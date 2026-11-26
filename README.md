@@ -61,6 +61,9 @@ The first time you run `media-import` or `media-organize`, they ask:
 4. Event folders by month (`2025/08 Holiday`) or by year (`2025/Holiday`)
 5. Which file types to handle: RAW, JPG/HEIC, PNG, video
 6. Whether `media-import` should ask "Private or work?" for each event
+7. Favourites from the camera: which photos count (stars, protected or
+   both), the subfolder for them, and what to do when there are favourites
+   on the card (see [Favourites](#favourites-rated-or-protected-in-the-camera))
 
 The answers are saved in `~/.config/media-tools/config`. To change them:
 
@@ -84,6 +87,8 @@ A few advanced settings are only in the file:
 ```bash
 media-import                   # find the SD card and start
 media-import --card FOLDER     # a card mounted elsewhere, or any folder
+media-import --all             # this run: everything together
+media-import --favourites-first / --favourites-only
 media-import --sort-exports    # sort edited photos next to their originals
 media-import --stats           # statistics per camera and lens
 media-import --help
@@ -107,6 +112,37 @@ Notes:
 - `--card` works with any folder, not only SD cards, for example photos
   copied from a phone. The files are copied and verified; the folder is
   left as it was.
+
+### Favourites (rated or protected in the camera)
+
+Give the best photos stars in the camera, or protect (lock) them – for
+example during a break in a match. `media-import` sees them as favourites:
+
+```
+   3)  2025-08-21   412  photos       3 videos  ★  23
+...
+✔ «Match» added (412 photos, 3 videos; ★ 23 favourite(s) first).
+```
+
+- Favourites go to a subfolder inside the event, by default
+  `Photo/Canon/2025/08 Match/Picks/`. The rest goes to the event folder.
+  Each photo is stored once; the stars also stay in the file, so Lightroom,
+  darktable and digiKam show them.
+- What happens is chosen in `media-setup`, so a normal run needs no extra
+  questions:
+  - **favourites first** (default): the favourites are copied and verified
+    first, and you get a notification, so you can start editing or sending
+    them. Then the rest is copied.
+  - **only the favourites**: the rest stays on the card, and the card is
+    reported as *not* fully imported. Import the rest later with
+    `media-import --all`; it goes to the same event folder automatically.
+  - **everything together**, or **ask every time**.
+- `--all`, `--favourites-first` and `--favourites-only` override the setting
+  for one run.
+- If a photo exists as RAW and JPG, a star on either of them counts.
+- If the card is locked (the lock switch on the SD card), every file looks
+  protected, so protection is not used then; stars still are.
+- `--stats` shows how many of your files were favourites.
 
 ## media-organize
 

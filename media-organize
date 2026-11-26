@@ -347,12 +347,12 @@ info "  Reading ${SOURCES[0]} ..."
 #   info:  job|first-date|newfolder|last-date
 EXT_ARGS=()
 MAIN_EXT="$RAW_EXT"; SIDE_EXT="XMP"; ROOT_MAIN="$PHOTO_ROOT"; KIND="photo"
-FMT='$Directory/$FileName|$Make|$Model|$Software|$DateTimeOriginal|$CreateDate|$FileModifyDate|-'
+FMT='$Directory/$FileName|${Make;tr/|/-/}|${Model;tr/|/-/}|${Software;tr/|/-/}|$DateTimeOriginal|$CreateDate|$FileModifyDate|-'
 if [ "$PNG" -eq 1 ]; then EXT_ARGS=(-ext PNG)    # --png: only the PNG files
 elif [ "$VIDEO" -eq 1 ]; then                    # --video: only video files
     for e in $VIDEO_EXT; do EXT_ARGS+=(-ext "$e"); done
     MAIN_EXT="$VIDEO_EXT"; SIDE_EXT="$VIDEO_SIDE"; ROOT_MAIN="$VIDEO_ROOT"; KIND="video"
-    FMT='$Directory/$FileName|$Make|$Model|$Software|$DateTimeOriginal|$CreationDate|$FileModifyDate|$CreateDate'
+    FMT='$Directory/$FileName|${Make;tr/|/-/}|${Model;tr/|/-/}|${Software;tr/|/-/}|$DateTimeOriginal|$CreationDate|$FileModifyDate|$CreateDate'
 else                                             # the photo types chosen in media-setup
     [ "$USE_RAW" -eq 1 ] && for e in $RAW_EXT; do EXT_ARGS+=(-ext "$e"); done
     [ "$USE_JPG" -eq 1 ] && for e in $JPG_EXT; do EXT_ARGS+=(-ext "$e"); done

@@ -9,6 +9,12 @@
 # License: MIT (see --copyright or the end of this comment)
 #
 # Changelog:
+#   1.1  Favourites: photos you rated (stars) or protected in the camera can
+#        be copied first, or alone, into a Picks/ folder inside the event.
+#        Chosen in media-setup; --all, --favourites-first, --favourites-only
+#        override it for one run. The card list shows ★ per date.
+#        Dates imported before keep their event name and folder.
+#        Copies of protected photos are no longer read-only.
 #   1.0  First public version. Settings are asked on the first run and
 #        saved in ~/.config/media-tools/config (change them with --setup).
 #        - Photos and videos from cameras and drones (Canon, DJI, ...)
@@ -41,7 +47,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-VERSION="1.0"
+VERSION="1.1"
 AUTHOR="Sturla Martin Kolding"
 PROG="media-import"
 
@@ -64,6 +70,11 @@ UTC_BRANDS=""
 EXPORT_INBOX="$HOME/Pictures/Inbox"
 EXPORT_ROOT="$HOME/Pictures"
 CARD_ROOT="/media/$USER"
+FAV_USE="yes"          # use ratings / protection from the camera
+FAV_MIN_RATING="1"     # minimum stars (0 = stars are not used)
+FAV_PROTECTED="yes"    # protected (locked) photos count as favourites
+FAV_FOLDER="Picks"     # subfolder in the event folder ("" = none)
+FAV_MODE="first"       # first | only | all | ask
 
 # Read KEY="value" lines from the settings file (the file is read, never run)
 load_config() {
@@ -75,7 +86,8 @@ load_config() {
         case "$key" in
             IMPORT_ROOT|SPLIT_PHOTO_VIDEO|PHOTO_DIR|VIDEO_DIR|BRAND_FOLDERS|OWN_MODELS|\
             OTHER_DIR|FOLDER_LEVEL|FILE_TYPES|WORK_SPLIT|WORK_DIR|NOTIFY|UTC_BRANDS|\
-            EXPORT_INBOX|EXPORT_ROOT|CARD_ROOT) ;;
+            EXPORT_INBOX|EXPORT_ROOT|CARD_ROOT|FAV_USE|FAV_MIN_RATING|FAV_PROTECTED|\
+            FAV_FOLDER|FAV_MODE) ;;
             *) continue ;;
         esac
         case "$val" in "~") val="$HOME" ;; "~/"*) val="$HOME/${val:2}" ;; esac
@@ -182,6 +194,9 @@ Usage:
                        phone: they are copied and verified, the folder is
                        left as it was.
   $PROG --no-notify    Start the import without a desktop notification
+  $PROG --all               This run: import everything together
+  $PROG --favourites-first  This run: the favourites first, then the rest
+  $PROG --favourites-only   This run: only the favourites
   $PROG --setup        Change the settings (runs media-setup)
   $PROG --sort-exports Sort edited photos from the export inbox
                        into the same folders as their originals
@@ -217,6 +232,14 @@ HELP
   - Files already imported are skipped, even if you have moved them
     away since.
 
+Favourites (rated or protected in the camera):
+  Give photos stars in the camera, or protect (lock) them. They count as
+  favourites, $(if [ -n "$FAV_FOLDER" ]; then echo "and go to a $FAV_FOLDER/ folder inside the event folder."; else echo "and stay in the event folder with the rest."; fi)
+  Your setting: $(fav_text)
+  "first": the favourites are copied and verified first, so you can start
+  editing or sending them, then the rest follows. "only": the rest stays on
+  the card (import it later with --all, it goes to the same event folder).
+
 Requirements:
   exiftool      reads the date and camera stored in the files (required)
                 Debian/Ubuntu: sudo apt install libimage-exiftool-perl
@@ -237,6 +260,14 @@ Sorting edited photos (--sort-exports):
 
 Log and statistics are kept in $STATE/
 HELP
+}
+
+fav_text() {
+    if [ "$FAV_USE" != yes ]; then echo "not used"; return; fi
+    local t=""
+    [ "${FAV_MIN_RATING:-0}" -gt 0 ] 2>/dev/null && t="${FAV_MIN_RATING}+ stars"
+    [ "$FAV_PROTECTED" = yes ] && t="${t:+$t or }protected"
+    echo "${t:-nothing} – mode: $FAV_MODE"
 }
 
 show_copyright() {
@@ -295,6 +326,7 @@ show_stats() {
             n++
             if (first == "" || $1 < first) first = $1
             if ($8 == "photo") p++; else v++
+            if ($11 == "fav") nf++
             if (strftime("%Y", $1) == year) { if ($8 == "photo") py++; else vy++ }
             imports[$2 "|" $3] = 1
             cam = $5; if ($6 != "-" && $6 != "") cam = cam "  " D "(" $6 ")" R
@@ -309,6 +341,7 @@ show_stats() {
             printf "  %-18s %s, %s\n", "Imported:", pl(p+0, "photo"), pl(v+0, "video")
             printf "  %-18s %s, %s\n", "Imported in " year ":", pl(py+0, "photo"), pl(vy+0, "video")
             printf "  %-18s %s\n", "Imports:", fmt(ni)
+            if (nf > 0) printf "  %-18s %s  %s(%.0f%% of all files)%s\n", "Favourites:", fmt(nf), D, 100 * nf / n, R
             if (since > 0) printf "  %-18s %s  %s(last reset)%s\n", "Since:", strftime("%Y-%m-%d", since), D, R
             else           printf "  %-18s %s  %s(first import)%s\n", "Since:", strftime("%Y-%m-%d", first), D, R
             head("By camera")
@@ -369,7 +402,9 @@ sort_exports() {
                 d = substr($10, length(wroot) + 1); sub(/\/[^\/]*$/, "", d); print $9 "|" w "/" d; next }
             $8 == "photo" && index($10, root) == 1 {
                 d = substr($10, length(root) + 1); sub(/\/[^\/]*$/, "", d); print $9 "|" d }' "$RECORDS"
-    } | awk -F'|' '!seen[$1]++' > "$tmp/where"
+    } | awk -F'|' -v OFS='|' -v fav="$FAV_FOLDER" '
+        { if (fav != "" && substr($2, length($2) - length(fav)) == "/" fav) $2 = substr($2, 1, length($2) - length(fav) - 1)
+          if (!seen[$1]++) print }' > "$tmp/where"
 
     local moved=0 unknown=0 replaced=0
     : > "$tmp/moved"; : > "$tmp/unknown"
@@ -410,7 +445,7 @@ sort_exports() {
 }
 
 # --- Command line options ------------------------------------------------
-CARD_ARG=""; NEXT_CARD=0
+CARD_ARG=""; NEXT_CARD=0; MODE_ARG=""
 for ARG in "$@"; do
     if [ "$NEXT_CARD" -eq 1 ]; then CARD_ARG="${ARG%/}"; NEXT_CARD=0; continue; fi
     case "$ARG" in
@@ -424,6 +459,9 @@ for ARG in "$@"; do
         --sort-exports)        SORT_EXPORTS=1 ;;
         --no-notify)           NOTIFY="off" ;;
         --card)                NEXT_CARD=1 ;;
+        --all)                 MODE_ARG="all" ;;
+        --favourites-first|--favorites-first) MODE_ARG="first" ;;
+        --favourites-only|--favorites-only)   MODE_ARG="only" ;;
         *)  echo "Unknown option: $ARG"; echo; show_help; exit 1 ;;
     esac
 done
@@ -499,15 +537,29 @@ ok "Found the card: $CARD"
 info "  Reading the card ..."
 
 # --- 2. Read every photo and video on the card ---------------------------
+# "|" separates the fields, so it is replaced in text fields (some lens
+# names contain it, e.g. "35mm F1.4 DG HSM | Art 012")
 EXT_ARGS=()
 for e in $PHOTO_EXT $VIDEO_EXT; do EXT_ARGS+=(-ext "$e"); done
 
 exiftool -q -q -f -r "${EXT_ARGS[@]}" \
-    -p '$Directory/$FileName|$Make|$Model|$SerialNumber|$LensModel|$DateTimeOriginal|${QuickTime:CreateDate}' \
+    -p '$Directory/$FileName|${Make;tr/|/-/}|${Model;tr/|/-/}|${SerialNumber;tr/|/-/}|${LensModel;tr/|/-/}|$DateTimeOriginal|${QuickTime:CreateDate}|$Rating' \
     "$CARD" > "$TMP/raw" 2>/dev/null
 
 # Subtitle files (.SRT) belonging to videos
 find "$CARD" -type f -iname '*.srt' > "$TMP/srt"
+
+# Protected (locked) photos are read-only on the card. If the whole card is
+# read-only (lock switch), every file looks protected: then it is not used.
+: > "$TMP/protected"
+if [ "$FAV_USE" = yes ] && [ "$FAV_PROTECTED" = yes ]; then
+    if [ -w "$CARD" ]; then
+        find "$CARD" -type f ! -perm -u+w > "$TMP/protected"
+    else
+        info "  The card is read-only (lock switch?), so protected photos cannot be seen as favourites."
+    fi
+fi
+MINR=0; [ "$FAV_USE" = yes ] && [[ "$FAV_MIN_RATING" =~ ^[0-9]+$ ]] && MINR="$FAV_MIN_RATING"
 
 # Photos and videos of types not chosen in the settings (they are not imported)
 OTHER_TYPES=$(find "$CARD" -type f -not -name '.*' -printf '%f\n' | awk -v all="$ALL_KNOWN_EXT" -v use="$PHOTO_EXT $VIDEO_EXT" '
@@ -519,7 +571,8 @@ OTHER_TYPES=$(find "$CARD" -type f -not -name '.*' -printf '%f\n' | awk -v all="
 
 # Build one line per file:
 #   type|brand|model|serial|lens|datetime14|number|path|ext|srt
-awk -F'|' -v raw="$RAW_EXT" -v vid="$VIDEO_EXT" -v own="$OWN_MODELS" -v other="$OTHER_DIR" '
+awk -F'|' -v raw="$RAW_EXT" -v vid="$VIDEO_EXT" -v own="$OWN_MODELS" -v other="$OTHER_DIR" \
+    -v minr="$MINR" -v favf="$TMP/favs" '
     BEGIN {
         n = split(raw, a, " "); for (i=1; i<=n; i++) israw[a[i]] = 1
         n = split(vid, a, " "); for (i=1; i<=n; i++) isvid[a[i]] = 1
@@ -528,6 +581,7 @@ awk -F'|' -v raw="$RAW_EXT" -v vid="$VIDEO_EXT" -v own="$OWN_MODELS" -v other="$
     FILENAME == ARGV[1] {   # SRT list: key = lowercase dir/stem
         s = $0; k = tolower(s); sub(/\.[^.\/]*$/, "", k); srt[k] = s; next
     }
+    FILENAME == ARGV[2] { prot[$0] = 1; next }   # protected files
     function digits14(s,   t) {
         t = s; gsub(/[^0-9]/, "", t)
         if (length(t) < 14 || substr(t,1,4) == "0000") return ""
@@ -573,6 +627,12 @@ awk -F'|' -v raw="$RAW_EXT" -v vid="$VIDEO_EXT" -v own="$OWN_MODELS" -v other="$
 
         line[++N] = type "|" brand "|" model "|" serial "|" lens "|" dt "|" num "|" path "|" ext "|" s
         group[N] = (type == "photo") ? k : ""
+        PATHS[N] = path
+        # Favourite: enough stars, or protected. A RAW file and its JPG count
+        # as one photo, so either of them makes it a favourite.
+        r = $8
+        if ((minr > 0 && r ~ /^[0-9]+$/ && r + 0 >= minr) || (path in prot)) {
+            isfav[N] = 1; if (group[N] != "") gfav[group[N]] = 1 }
         if (type == "photo" && (EXT in israw)) hasraw[k] = 1
         israwf[N] = (EXT in israw)
     }
@@ -581,9 +641,11 @@ awk -F'|' -v raw="$RAW_EXT" -v vid="$VIDEO_EXT" -v own="$OWN_MODELS" -v other="$
             # Photos: skip the JPG when a RAW with the same name exists
             if (group[i] != "" && !israwf[i] && (group[i] in hasraw)) continue
             print line[i]
+            if ((i in isfav) || (group[i] != "" && (group[i] in gfav))) print PATHS[i] > favf
         }
         if (nodate > 0) print nodate > "/dev/stderr"
-    }' "$TMP/srt" "$TMP/raw" > "$TMP/files" 2> "$TMP/nodate"
+    }' "$TMP/srt" "$TMP/protected" "$TMP/raw" > "$TMP/files" 2> "$TMP/nodate"
+touch "$TMP/favs"
 
 # Fill in missing camera model and serial number (e.g. DJI videos) when the
 # card holds only one camera of that brand
@@ -643,13 +705,14 @@ update_status() {
                   if (match(f, /^[0-9]{8}-[0-9]{6}-[0-9]+-/)) print t "|" b "|" substr(f, 1, RLENGTH-1) }'
         done
     } | sort -u > "$TMP/imported"
-    #   status: media line + |1 or |0
+    #   status: media line + |imported (1/0) + |favourite (1/0)
     awk -F'|' 'FILENAME==ARGV[1] { imp[$0]=1; next }
-               { print $0 "|" (((($1 "|" $2 "|" $6) in imp) || (($1 "|*|" $6) in imp)) ? 1 : 0) }' \
-        "$TMP/imported" "$TMP/media" > "$TMP/status"
-    #   dates: date|photos|videos|imported
-    awk -F'|' '{ d=substr($6,1,8); if ($1=="photo") p[d]++; else v[d]++; i[d]+=$10; all[d]=1 }
-               END { for (d in all) print d "|" p[d]+0 "|" v[d]+0 "|" i[d]+0 }' \
+               FILENAME==ARGV[2] { fav[$0]=1; next }
+               { print $0 "|" (((($1 "|" $2 "|" $6) in imp) || (($1 "|*|" $6) in imp)) ? 1 : 0) "|" (($7 in fav) ? 1 : 0) }' \
+        "$TMP/imported" "$TMP/favs" "$TMP/media" > "$TMP/status"
+    #   dates: date|photos|videos|imported|favourites
+    awk -F'|' '{ d=substr($6,1,8); if ($1=="photo") p[d]++; else v[d]++; i[d]+=$10; f[d]+=$11; all[d]=1 }
+               END { for (d in all) print d "|" p[d]+0 "|" v[d]+0 "|" i[d]+0 "|" f[d]+0 }' \
         "$TMP/status" | sort > "$TMP/dates"
 }
 
@@ -660,7 +723,8 @@ update_status
 # =========================================================================
 : > "$TMP/queued"
 JOBS=0
-EVENTS=(); EVENT_FILES=(); DATE_TEXTS=(); FIRSTS=(); WORKS=()
+EVENTS=(); EVENT_FILES=(); DATE_TEXTS=(); FIRSTS=(); WORKS=(); JOBMODES=()
+ANY_ONLY=0
 
 # Ask "private or work?" (only when WORK_SPLIT is on). Prints 1 for work.
 ask_work() {
@@ -673,11 +737,12 @@ ask_work() {
 while true; do
     heading "On the card"
     NR=0
-    while IFS='|' read -r D P V I; do
+    while IFS='|' read -r D P V I F; do
         NR=$((NR + 1))
         N=$((P + V))
         if [ "$P" -gt 0 ]; then WHAT=$(printf '%5s  %-10s' "$P" "photo$([ "$P" -ne 1 ] && echo s)"); else WHAT=$(printf '%17s' ""); fi
         if [ "$V" -gt 0 ]; then WHAT+=$(printf '%3s %-7s' "$V" "video$([ "$V" -ne 1 ] && echo s)"); else WHAT+=$(printf '%11s' ""); fi
+        if [ "$F" -gt 0 ]; then WHAT+=$(printf ' %s★%4s%s' "$YELLOW" "$F" "$RESET"); else WHAT+="      "; fi
         Q_EVENT=$(awk -F'|' -v d="$D" '$1==d { print $2 }' "$TMP/queued")
         if [ -n "$Q_EVENT" ]; then
             printf '  %s%2d)  %s %s  → %s%s\n' "$CYAN" "$NR" "$(nice_date "$D")" "$WHAT" "$Q_EVENT" "$RESET"
@@ -735,9 +800,30 @@ while true; do
 
     info "  Selected: $DATE_TEXT"
     echo
-    WORK=$(ask_work)
-    [ -n "$WORK" ] && info "  Work: $WORK_DIR"
-    read -rp "${BOLD}Event${RESET} (e.g. Holiday): " EVENT
+    # Were some of these dates imported before? Then use the same event,
+    # folder (first date) and private/work choice.
+    PREV=""; PREVFIRST=""; PREVWORK=""
+    if [ -f "$RECORDS" ]; then
+        PREVINFO=$(awk -F'\t' -v w="$WORK_ROOT/" 'FILENAME==ARGV[1] { v[$1]=1; next }
+            (substr($9,1,8) in v) { ev[$3]=1; n[$3]++ }
+            { d = substr($9,1,8); if (!($3 in first) || d < first[$3]) first[$3] = d
+              if (index($10, w) == 1) work[$3] = 1 }
+            END { c = 0; for (e in ev) { c++; name = e }
+                  if (c == 1) print name "\t" first[name] "\t" ((name in work) ? 1 : "") }' \
+            "$TMP/picked_dates" "$RECORDS")
+        IFS=$'\t' read -r PREV PREVFIRST PREVWORK <<< "$PREVINFO"
+    fi
+    if [ -n "$PREV" ]; then
+        info "  Imported before as «$PREV» – the rest goes to the same folder."
+        WORK="$PREVWORK"; FIRST="$PREVFIRST"
+        read -rp "${BOLD}Event${RESET} [$PREV]: " EVENT
+        [ -z "$EVENT" ] && EVENT="$PREV"
+        [ "$EVENT" != "$PREV" ] && FIRST=$(head -n 1 "$TMP/picked_dates")
+    else
+        WORK=$(ask_work)
+        [ -n "$WORK" ] && info "  Work: $WORK_DIR"
+        read -rp "${BOLD}Event${RESET} (e.g. Holiday): " EVENT
+    fi
     if [ -z "$EVENT" ] || [[ "$EVENT" == */* ]]; then
         echo
         fail "You need to type an event name (without /)."
@@ -755,6 +841,25 @@ while true; do
         continue
     fi
 
+    # Favourites: copy them first, only them, or everything together
+    NFAV=$(awk -F'|' '$11==1' "$TMP/job_$JOBS" | wc -l)
+    MODE="${MODE_ARG:-$FAV_MODE}"
+    [ "$FAV_USE" = yes ] || MODE=all
+    if [ "$NFAV" -eq 0 ]; then
+        if [ "$MODE" = only ]; then
+            echo
+            fail "No favourites to import on these dates (only favourites are imported)."
+            info "  Use $PROG --all to import everything."
+            continue
+        fi
+        MODE=all
+    elif [ "$MODE" = ask ]; then
+        read -rp "${BOLD}$NFAV favourite(s): [f]irst, [o]nly them, or [a]ll together?${RESET} [f] " A
+        case "$A" in o|O) MODE=only ;; a|A) MODE=all ;; *) MODE=first ;; esac
+    fi
+    [ "$MODE" = only ] && ANY_ONLY=1
+    JOBMODES+=("$MODE")
+
     EVENTS+=("$EVENT")
     WORKS+=("$WORK")
     EVENT_FILES+=("$(echo "$EVENT" | tr ' ' '-')")
@@ -767,7 +872,12 @@ while true; do
     NV=$((COUNT - NP))
     echo
     if [ -n "$WORK" ]; then WTXT=" – work"; else WTXT=""; fi
-    ok "«$EVENT» added ($(plural "$NP" photo), $(plural "$NV" video))$WTXT."
+    case "$MODE" in
+        first) FTXT="; ★ $NFAV favourite(s) first" ;;
+        only)  FTXT="; only the ★ $NFAV favourite(s)" ;;
+        *)     FTXT=""; [ "$NFAV" -gt 0 ] && FTXT="; ★ $NFAV favourite(s)" ;;
+    esac
+    ok "«$EVENT» added ($(plural "$NP" photo), $(plural "$NV" video)$FTXT)$WTXT."
     echo
     read -rp "${BOLD}Add more events?${RESET} [y/N] " MORE
     yes_answer "$MORE" || break
@@ -789,16 +899,117 @@ dest_folder() {
 # =========================================================================
 #  PART 2: Confirm and copy everything
 # =========================================================================
+# Which files of job J are copied in a pass:  pass_files J PASS
+#   fav:  the favourites of jobs set to "first" or "only"
+#   rest: the rest of "first" jobs, and everything of "all" jobs
+pass_files() {
+    case "$2:${JOBMODES[$1]}" in
+        fav:first|fav:only) awk -F'|' '$11==1' "$TMP/job_$1" ;;
+        rest:first)         awk -F'|' '$11!=1' "$TMP/job_$1" ;;
+        rest:all)           cat "$TMP/job_$1" ;;
+    esac
+}
+
+# Copy one pass into the archive; the copies are listed in $TMP/copied
+copy_pass() {   # copy_pass PASS
+    : > "$TMP/copied"
+    local j COUNT i DONE SKIPPED FOLDER DST SDST T B M S L KEY P E SRT IMP FAV TITLE
+    for ((j=0; j<JOBS; j++)); do
+        pass_files "$j" "$1" > "$TMP/pass_$j"
+        COUNT=$(wc -l < "$TMP/pass_$j")
+        [ "$COUNT" -eq 0 ] && continue
+        TITLE="${EVENTS[$j]}"
+        [ "$1" = fav ] && TITLE="★ ${EVENTS[$j]}"
+        heading "Copying: $TITLE"
+        i=0; DONE=0; SKIPPED=0
+        while IFS='|' read -r T B M S L KEY P E SRT IMP FAV; do
+            i=$((i + 1))
+            FOLDER=$(dest_folder "$T" "$B" "$j")
+            [ "$FAV" = 1 ] && [ -n "$FAV_FOLDER" ] && FOLDER="$FOLDER/$FAV_FOLDER"
+            mkdir -p "$FOLDER"
+            DST="$FOLDER/$KEY-${EVENT_FILES[$j]}.$E"
+            if [ -e "$DST" ]; then
+                SKIPPED=$((SKIPPED + 1))
+            else
+                # chmod: a photo protected in the camera is read-only on the card,
+                # and cp would make the copy read-only too
+                cp --preserve=timestamps "$P" "$DST" && chmod u+w "$DST" && {
+                    DONE=$((DONE + 1))
+                    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                        "$P" "$DST" "$T" "$B" "$M" "$S" "$L" "$KEY" "$j" "media" "$FAV" >> "$TMP/copied"
+                }
+                # The subtitle file (.SRT) follows its video
+                if [ "$SRT" != "-" ]; then
+                    SDST="${DST%.*}.${SRT##*.}"
+                    if [ ! -e "$SDST" ] && cp --preserve=timestamps "$SRT" "$SDST" && chmod u+w "$SDST"; then
+                        printf '%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t%s\t%s\n' \
+                            "$SRT" "$SDST" "$j" "srt" "$FAV" >> "$TMP/copied"
+                    fi
+                fi
+            fi
+            progress "$i" "$COUNT" "Copying"
+        done < "$TMP/pass_$j"
+        echo
+        echo
+        ok "$DONE of $COUNT files copied."
+        [ "$SKIPPED" -gt 0 ] && info "  $SKIPPED already existed and were skipped."
+    done
+}
+
+# Verify the copies of one pass and save them in the import history
+verify_pass() {   # verify_pass HEADING
+    local CHECK i=0 BAD=0 SRC DST T B M S L KEY J KIND FAV
+    CHECK=$(wc -l < "$TMP/copied")
+    [ "$CHECK" -eq 0 ] && return 0
+    heading "$1"
+    echo "${GREEN}${BOLD}→ You can start working with the files now.${RESET}"
+    info "  Meanwhile I check that the copies are identical to the originals."
+    echo
+    : > "$TMP/good_pass"
+    while IFS=$'\t' read -r SRC DST T B M S L KEY J KIND FAV; do
+        i=$((i + 1))
+        progress "$i" "$CHECK" "Verifying"
+        if cmp -s "$SRC" "$DST"; then
+            [ "$FAV" = 1 ] && F="fav" || F="-"
+            [ "$KIND" = media ] && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$SESSION" "${EVENTS[$J]}" "$J" "$B" "$M" "$S" "$L" "$T" "$KEY" "$DST" "$F" >> "$TMP/good_pass"
+        else
+            BAD=$((BAD + 1))
+            echo "$DST" >> "$TMP/errors"
+            rm -f "$DST"
+        fi
+    done < "$TMP/copied"
+    echo
+    echo
+    # records.tsv columns:
+    #   1 time  2 import-id  3 event  4 brand  5 model  6 serial  7 lens
+    #   8 type  9 key  10 path  11 fav (favourite) or -
+    mkdir -p "$STATE"
+    awk -F'\t' -v OFS='\t' '{ print $1, $1 "-" $3, $2, $4, $5, $6, $7, $8, $9, $10, $11 }' \
+        "$TMP/good_pass" >> "$RECORDS"
+    cat "$TMP/good_pass" >> "$TMP/good"
+    ERRORS=$((ERRORS + BAD))
+    PASS_CHECK=$CHECK; PASS_BAD=$BAD
+}
+
 if [ "$JOBS" -gt 0 ]; then
     TOTAL=0
     heading "Ready to copy"
     for ((j=0; j<JOBS; j++)); do
         NP=$(awk -F'|' '$1=="photo"' "$TMP/job_$j" | wc -l)
         NV=$(awk -F'|' '$1=="video"' "$TMP/job_$j" | wc -l)
+        NF=$(awk -F'|' '$11==1' "$TMP/job_$j" | wc -l)
         if [ -n "${WORKS[$j]}" ]; then echo "  ${BOLD}${EVENTS[$j]}${RESET}  ${YELLOW}(work)${RESET}"
         else echo "  ${BOLD}${EVENTS[$j]}${RESET}"; fi
         echo "    ${DIM}Files:${RESET}   $(plural "$NP" photo), $(plural "$NV" video)"
         echo "    ${DIM}Dates:${RESET}   ${DATE_TEXTS[$j]}"
+        if [ "$NF" -gt 0 ]; then
+            case "${JOBMODES[$j]}" in
+                first) FT="copied first" ;; only) FT="only these are copied" ;; *) FT="copied with the rest" ;;
+            esac
+            WHERE=""; [ -n "$FAV_FOLDER" ] && WHERE=" → $FAV_FOLDER/"
+            echo "    ${DIM}Favourites:${RESET} ${YELLOW}★ $NF${RESET}$WHERE  ${DIM}($FT)${RESET}"
+        fi
         FIRSTLINE=1
         cut -d'|' -f1,2 "$TMP/job_$j" | sort -u | while IFS='|' read -r T B; do
             dest_folder "$T" "$B" "$j"
@@ -807,7 +1018,7 @@ if [ "$JOBS" -gt 0 ]; then
             printf '    %s%-8s%s %s\n' "$DIM" "$LBL" "$RESET" "$F"
         done
         echo
-        TOTAL=$((TOTAL + NP + NV))
+        if [ "${JOBMODES[$j]}" = only ]; then TOTAL=$((TOTAL + NF)); else TOTAL=$((TOTAL + NP + NV)); fi
     done
     echo "  ${BOLD}Total:${RESET}   $TOTAL files in $JOBS event(s)"
     echo
@@ -819,87 +1030,48 @@ if [ "$JOBS" -gt 0 ]; then
         echo
         info "Cancelled. Nothing has been copied."
     else
-        : > "$TMP/copied"
         SESSION=$(date +%s)
-        for ((j=0; j<JOBS; j++)); do
-            heading "Copying: ${EVENTS[$j]}  ($((j + 1)) of $JOBS)"
-            COUNT=$(wc -l < "$TMP/job_$j")
-            i=0; DONE=0; SKIPPED=0
-            while IFS='|' read -r T B M S L KEY P E SRT _; do
-                i=$((i + 1))
-                FOLDER=$(dest_folder "$T" "$B" "$j")
-                mkdir -p "$FOLDER"
-                DST="$FOLDER/$KEY-${EVENT_FILES[$j]}.$E"
-                if [ -e "$DST" ]; then
-                    SKIPPED=$((SKIPPED + 1))
-                else
-                    # chmod: a photo protected in the camera is read-only on the card,
-                    # and cp would make the copy read-only too
-                    cp --preserve=timestamps "$P" "$DST" && chmod u+w "$DST" && {
-                        DONE=$((DONE + 1))
-                        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                            "$P" "$DST" "$T" "$B" "$M" "$S" "$L" "$KEY" "$j" "media" >> "$TMP/copied"
-                    }
-                    # The subtitle file (.SRT) follows its video
-                    if [ "$SRT" != "-" ]; then
-                        SDST="${DST%.*}.${SRT##*.}"
-                        if [ ! -e "$SDST" ] && cp --preserve=timestamps "$SRT" "$SDST" && chmod u+w "$SDST"; then
-                            printf '%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t%s\n' \
-                                "$SRT" "$SDST" "$j" "srt" >> "$TMP/copied"
-                        fi
-                    fi
-                fi
-                progress "$i" "$COUNT" "Copying"
-            done < "$TMP/job_$j"
-            echo
-            echo
-            ok "$DONE of $COUNT files copied."
-            [ "$SKIPPED" -gt 0 ] && info "  $SKIPPED already existed and were skipped."
-        done
-
-        # --- Verify all copies --------------------------------------
-        CHECK=$(wc -l < "$TMP/copied")
-        heading "Verifying the copies"
-        echo "${GREEN}${BOLD}→ You can start working with the files now.${RESET}"
-        info "  Meanwhile I check that the copies are identical to the originals."
-        echo
-        ERRORS=0; i=0
+        ERRORS=0
         : > "$TMP/errors"; : > "$TMP/good"
-        while IFS=$'\t' read -r SRC DST T B M S L KEY J KIND; do
-            i=$((i + 1))
-            progress "$i" "$CHECK" "Verifying"
-            if cmp -s "$SRC" "$DST"; then
-                [ "$KIND" = media ] && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                    "$SESSION" "${EVENTS[$J]}" "$J" "$B" "$M" "$S" "$L" "$T" "$KEY" "$DST" >> "$TMP/good"
-            else
-                ERRORS=$((ERRORS + 1))
-                echo "$DST" >> "$TMP/errors"
-                rm -f "$DST"
-            fi
-        done < "$TMP/copied"
-        echo
-        echo
 
-        # --- Save to history and log --------------------------------
+        # Pass 1: the favourites (for "first" and "only")
+        copy_pass fav
+        if [ -s "$TMP/copied" ]; then
+            verify_pass "Verifying the favourites"
+            if [ "$PASS_BAD" -eq 0 ]; then
+                ok "${BOLD}Favourites ready:${RESET} all $PASS_CHECK files are OK."
+                awk -F'\t' '{ d = $10; sub(/\/[^\/]*$/, "", d); print d }' "$TMP/good_pass" | sort -u \
+                    | while IFS= read -r D; do info "    $D"; done
+                notify "Favourites ready: $PASS_CHECK files."
+            else
+                fail "$PASS_BAD favourite(s) did not match the original."
+            fi
+        fi
+
+        # Pass 2: the rest
+        copy_pass rest
+        if [ -s "$TMP/copied" ]; then
+            verify_pass "Verifying the copies"
+        fi
+
+        # --- Log, one line per event ----------------------------------
         mkdir -p "$STATE"
-        # records.tsv columns:
-        #   1 time  2 import-id  3 event  4 brand  5 model  6 serial  7 lens
-        #   8 type  9 key  10 path
-        awk -F'\t' -v OFS='\t' '{ print $1, $1 "-" $3, $2, $4, $5, $6, $7, $8, $9, $10 }' \
-            "$TMP/good" >> "$RECORDS"
         for ((j=0; j<JOBS; j++)); do
             NP=$(awk -F'\t' -v j="$j" '$3==j && $8=="photo"' "$TMP/good" | wc -l)
             NV=$(awk -F'\t' -v j="$j" '$3==j && $8=="video"' "$TMP/good" | wc -l)
+            NF=$(awk -F'\t' -v j="$j" '$3==j && $11=="fav"' "$TMP/good" | wc -l)
             [ $((NP + NV)) -eq 0 ] && continue
             if [ "$ERRORS" -eq 0 ]; then RES="verified OK"; else RES="$ERRORS error(s)"; fi
-            printf '%s  %-20s %-11s %-10s  %s   %s\n' \
+            FL=""; [ "$NF" -gt 0 ] && FL="  ★ $NF"
+            printf '%s  %-20s %-11s %-10s  %s   %s%s\n' \
                 "$(date '+%Y-%m-%d %H:%M')" "${EVENTS[$j]}" "$(plural "$NP" photo)," "$(plural "$NV" video)" \
-                "${DATE_TEXTS[$j]}" "$RES" >> "$LOGFILE"
+                "${DATE_TEXTS[$j]}" "$RES" "$FL" >> "$LOGFILE"
         done
 
+        ALL=$(wc -l < "$TMP/good")
         if [ "$ERRORS" -eq 0 ]; then
-            ok "Verification done: all $CHECK files are OK."
-            notify "Verification done: all $CHECK files are OK."
+            ok "Verification done: all $ALL files are OK."
+            notify "Verification done: all $ALL files are OK."
         else
             fail "${BOLD}WARNING: $ERRORS copies did not match the original:${RESET}"
             sed 's/^/    /' "$TMP/errors"
@@ -930,6 +1102,7 @@ if [ "$REMAINING" -eq 0 ]; then
 else
     fail "${BOLD}$REMAINING file(s) on the card are not imported yet.${RESET}"
     info "  Do not format the card until they are imported."
+    [ "$ANY_ONLY" -eq 1 ] && info "  Import the rest later with: $PROG --all"
 fi
 
 MOUNTPOINT=$(dirname "$CARD")

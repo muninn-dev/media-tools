@@ -8,7 +8,7 @@
 # Copyright (c) 2026 Sturla Martin Kolding
 # License: MIT (see the LICENSE file)
 
-VERSION="1.0"
+VERSION="1.1"
 PROG="media-setup"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/media-tools"
 CONFIG="$CONFIG_DIR/config"
@@ -70,10 +70,16 @@ UTC_BRANDS=""
 EXPORT_INBOX="~/Pictures/Inbox"
 EXPORT_ROOT="~/Pictures"
 CARD_ROOT="/media/$USER"
+FAV_USE="yes"
+FAV_MIN_RATING="1"
+FAV_PROTECTED="yes"
+FAV_FOLDER="Picks"
+FAV_MODE="first"
 
 KEYS="IMPORT_ROOT ARCHIVE_ROOT SPLIT_PHOTO_VIDEO PHOTO_DIR VIDEO_DIR EXPORT_DIR
       BRAND_FOLDERS OWN_MODELS OTHER_DIR FOLDER_LEVEL FILE_TYPES WORK_SPLIT WORK_DIR
-      NOTIFY UTC_BRANDS EXPORT_INBOX EXPORT_ROOT CARD_ROOT"
+      NOTIFY UTC_BRANDS EXPORT_INBOX EXPORT_ROOT CARD_ROOT
+      FAV_USE FAV_MIN_RATING FAV_PROTECTED FAV_FOLDER FAV_MODE"
 
 # Lines like KEY="value". The file is read, never run.
 if [ -f "$CONFIG" ]; then
@@ -224,6 +230,44 @@ info "  own folder, photos and videos together, without brand folders."
 ask_yn WORK_SPLIT "Ask private or work?"
 [ "$WORK_SPLIT" = yes ] && ask_folder WORK_DIR "  Name of the work folder"
 
+heading "6. Favourites from the camera"
+info "  Photos you give stars in the camera, or protect (lock), can be favourites."
+info "  They go to their own folder inside the event, and can be copied first –"
+info "  handy when the best photos are needed quickly, e.g. after a match."
+ask_yn FAV_USE "Use favourites from the camera?"
+if [ "$FAV_USE" = yes ]; then
+    while true; do
+        ask FAV_MIN_RATING "  Minimum stars for a favourite (1-5, 0 = do not use stars)"
+        [[ "$FAV_MIN_RATING" =~ ^[0-5]$ ]] && break
+        fail "Answer a number from 0 to 5."
+    done
+    ask_yn FAV_PROTECTED "  Count protected (locked) photos as favourites?"
+    if [ "$FAV_MIN_RATING" = 0 ] && [ "$FAV_PROTECTED" = no ]; then
+        info "  Neither stars nor protection: favourites are turned off."
+        FAV_USE="no"
+    fi
+fi
+if [ "$FAV_USE" = yes ]; then
+    info "  Type - for no subfolder (favourites then stay in the event folder)."
+    while true; do
+        ask_optional FAV_FOLDER "  Subfolder for favourites"
+        F="${FAV_FOLDER%/}"
+        if [[ "$F" == */* ]] || [[ "$F" == *..* ]]; then fail "Give one folder name, e.g. Picks."; continue; fi
+        FAV_FOLDER="$F"; break
+    done
+    echo "  1) favourites first, then the rest   (you can start working sooner)"
+    echo "  2) only the favourites               (the rest stays on the card)"
+    echo "  3) everything together"
+    echo "  4) ask every time"
+    case "$FAV_MODE" in only) D=2 ;; all) D=3 ;; ask) D=4 ;; *) D=1 ;; esac
+    while true; do
+        read -rp "${BOLD}When there are favourites on the card?${RESET} [$D] " A || exit 1
+        case "${A:-$D}" in 1) FAV_MODE=first; break ;; 2) FAV_MODE=only; break ;;
+            3) FAV_MODE=all; break ;; 4) FAV_MODE=ask; break ;; *) fail "Answer 1, 2, 3 or 4." ;; esac
+    done
+    info "  You can override it for one run: media-import --all / --favourites-first / --favourites-only"
+fi
+
 # --- Summary --------------------------------------------------------------
 IR="$IMPORT_ROOT"; AR="$ARCHIVE_ROOT"
 if [ "$SPLIT_PHOTO_VIDEO" = yes ]; then PR="$IR/$PHOTO_DIR"; VR="$IR/$VIDEO_DIR"; else PR="$IR"; VR="$IR"; fi
@@ -236,6 +280,14 @@ echo "  Videos:   $VR/${B/Canon/DJI}2025/$EV/20250820-151200-0042-Holiday.MP4"
 [ "$WORK_SPLIT" = yes ] && echo "  Work:     $IR/$WORK_DIR/2025/$EV/..."
 [ -n "$OWN_MODELS" ] && echo "  Own cameras: ${OWN_MODELS//|/, }   (others go to $OTHER_DIR/)"
 echo "  Types:    $FILE_TYPES"
+if [ "$FAV_USE" = yes ]; then
+    FT=""; [ "$FAV_MIN_RATING" != 0 ] && FT="${FAV_MIN_RATING}+ stars"
+    [ "$FAV_PROTECTED" = yes ] && FT="${FT:+$FT or }protected"
+    if [ -n "$FAV_FOLDER" ]; then FW="$FAV_FOLDER/ in the event folder"; else FW="the event folder"; fi
+    echo "  Favourites: $FT → $FW, mode: $FAV_MODE"
+else
+    echo "  Favourites: not used"
+fi
 echo "  Archive for media-organize: $AR"
 echo
 read -rp "${BOLD}Save these settings?${RESET} [Y/n] " A || exit 1
@@ -275,6 +327,17 @@ FILE_TYPES="$FILE_TYPES"
 # Private or work (media-import)
 WORK_SPLIT="$WORK_SPLIT"
 WORK_DIR="$WORK_DIR"
+
+# Favourites from the camera (media-import)
+# FAV_MIN_RATING: minimum stars, 0 = stars are not used
+# FAV_PROTECTED: yes = protected (locked) photos are favourites
+# FAV_FOLDER: subfolder inside the event folder, empty = none
+# FAV_MODE: first | only | all | ask
+FAV_USE="$FAV_USE"
+FAV_MIN_RATING="$FAV_MIN_RATING"
+FAV_PROTECTED="$FAV_PROTECTED"
+FAV_FOLDER="$FAV_FOLDER"
+FAV_MODE="$FAV_MODE"
 
 # Advanced (not asked by media-setup)
 # NOTIFY: off = no desktop notification
