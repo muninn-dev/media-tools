@@ -9,6 +9,11 @@
 # License: MIT (see --copyright or the end of this comment)
 #
 # Changelog:
+#   1.2  Sessions: importing again within SESSION_HOURS (default 4) continues
+#        the same event – one Enter, and only the new files are copied.
+#        Photos starred or protected after they were imported are moved to
+#        Picks/ with their new star. The card is ejected when all is done.
+#        --new starts a new event, --yes skips the one question.
 #   1.1  Favourites: photos you rated (stars) or protected in the camera can
 #        be copied first, or alone, into a Picks/ folder inside the event.
 #        Chosen in media-setup; --all, --favourites-first, --favourites-only
@@ -47,7 +52,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-VERSION="1.1"
+VERSION="1.2"
 AUTHOR="Sturla Martin Kolding"
 PROG="media-import"
 
@@ -75,6 +80,7 @@ FAV_MIN_RATING="1"     # minimum stars (0 = stars are not used)
 FAV_PROTECTED="yes"    # protected (locked) photos count as favourites
 FAV_FOLDER="Picks"     # subfolder in the event folder ("" = none)
 FAV_MODE="first"       # first | only | all | ask
+SESSION_HOURS="4"      # import again within this time: same event (0 = off)
 
 # Read KEY="value" lines from the settings file (the file is read, never run)
 load_config() {
@@ -87,7 +93,7 @@ load_config() {
             IMPORT_ROOT|SPLIT_PHOTO_VIDEO|PHOTO_DIR|VIDEO_DIR|BRAND_FOLDERS|OWN_MODELS|\
             OTHER_DIR|FOLDER_LEVEL|FILE_TYPES|WORK_SPLIT|WORK_DIR|NOTIFY|UTC_BRANDS|\
             EXPORT_INBOX|EXPORT_ROOT|CARD_ROOT|FAV_USE|FAV_MIN_RATING|FAV_PROTECTED|\
-            FAV_FOLDER|FAV_MODE) ;;
+            FAV_FOLDER|FAV_MODE|SESSION_HOURS) ;;
             *) continue ;;
         esac
         case "$val" in "~") val="$HOME" ;; "~/"*) val="$HOME/${val:2}" ;; esac
@@ -197,6 +203,8 @@ Usage:
   $PROG --all               This run: import everything together
   $PROG --favourites-first  This run: the favourites first, then the rest
   $PROG --favourites-only   This run: only the favourites
+  $PROG --new          Start a new event, even if the last import was recent
+  $PROG --yes          Continue the last event without asking
   $PROG --setup        Change the settings (runs media-setup)
   $PROG --sort-exports Sort edited photos from the export inbox
                        into the same folders as their originals
@@ -239,6 +247,15 @@ Favourites (rated or protected in the camera):
   "first": the favourites are copied and verified first, so you can start
   editing or sending them, then the rest follows. "only": the rest stays on
   the card (import it later with --all, it goes to the same event folder).
+
+Several imports from one event (sessions):
+  If you import again within $SESSION_HOURS hour(s) of the last import, the same
+  event continues: only the files that are new on the card are copied, to the
+  same folder, after one Enter (none with --yes). Photos you starred or
+  protected after they were imported are moved to the favourites folder with
+  their new star. When everything is verified, the card is ejected.
+  Older files on the card (from before the event) are left for later.
+  Use --new for a new event. Turn it off with SESSION_HOURS="0".
 
 Requirements:
   exiftool      reads the date and camera stored in the files (required)
@@ -445,7 +462,7 @@ sort_exports() {
 }
 
 # --- Command line options ------------------------------------------------
-CARD_ARG=""; NEXT_CARD=0; MODE_ARG=""
+CARD_ARG=""; NEXT_CARD=0; MODE_ARG=""; NEW_SESSION=0; YES=0
 for ARG in "$@"; do
     if [ "$NEXT_CARD" -eq 1 ]; then CARD_ARG="${ARG%/}"; NEXT_CARD=0; continue; fi
     case "$ARG" in
@@ -460,6 +477,8 @@ for ARG in "$@"; do
         --no-notify)           NOTIFY="off" ;;
         --card)                NEXT_CARD=1 ;;
         --all)                 MODE_ARG="all" ;;
+        --new)                 NEW_SESSION=1 ;;
+        --yes|-y)              YES=1 ;;
         --favourites-first|--favorites-first) MODE_ARG="first" ;;
         --favourites-only|--favorites-only)   MODE_ARG="only" ;;
         *)  echo "Unknown option: $ARG"; echo; show_help; exit 1 ;;
@@ -726,6 +745,90 @@ JOBS=0
 EVENTS=(); EVENT_FILES=(); DATE_TEXTS=(); FIRSTS=(); WORKS=(); JOBMODES=()
 ANY_ONLY=0
 
+# =========================================================================
+#  Session: importing again soon after the last import continues that event
+# =========================================================================
+SESSIONF="$STATE/session"
+CONTINUE=0; PLAN=1
+S_EVENT=""; S_FIRST=""; S_WORK=""; S_FROM=""; S_TIME=""
+if [ "$NEW_SESSION" -eq 0 ] && [[ "$SESSION_HOURS" =~ ^[0-9]+$ ]] && [ "$SESSION_HOURS" -gt 0 ] \
+        && [ -f "$SESSIONF" ]; then
+    while IFS= read -r line; do
+        [[ "$line" =~ ^(S_EVENT|S_FIRST|S_WORK|S_FROM|S_TIME)=\"([^\"]*)\"$ ]] \
+            && printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
+    done < "$SESSIONF"
+    NOW=$(date +%s)
+    if [ -n "$S_EVENT" ] && [[ "$S_TIME" =~ ^[0-9]+$ ]] && [[ "$S_FROM" =~ ^[0-9]{14}$ ]] \
+            && [ $((NOW - S_TIME)) -ge 0 ] && [ $((NOW - S_TIME)) -lt $((SESSION_HOURS * 3600)) ]; then
+        # files taken from one hour before the first photo of the event
+        CUT=$(date -d "${S_FROM:0:4}-${S_FROM:4:2}-${S_FROM:6:2} ${S_FROM:8:2}:${S_FROM:10:2}:${S_FROM:12:2} 1 hour ago" +%Y%m%d%H%M%S 2>/dev/null)
+        [ -n "$CUT" ] && CONTINUE=1
+    fi
+fi
+
+if [ "$CONTINUE" -eq 1 ]; then
+    awk -F'|' -v cut="$CUT" '$10==0 && (substr($6,1,8) substr($6,10,6)) >= cut' "$TMP/status" > "$TMP/job_0"
+    OLDER=$(awk -F'|' -v cut="$CUT" '$10==0 && (substr($6,1,8) substr($6,10,6)) < cut' "$TMP/status" | wc -l)
+    # Starred or protected after the import: still in this event, not yet a favourite
+    : > "$TMP/rerated"
+    if [ -f "$RECORDS" ] && [ "$FAV_USE" = yes ]; then
+        awk -v ev="$S_EVENT" '
+            FILENAME == ARGV[1] { split($0, r, "\t")
+                if (r[3] == ev) { k = r[8] "|" r[4] "|" r[9]; p[k] = r[10]; f[k] = r[11] }; next }
+            { split($0, x, "|"); k = x[1] "|" x[2] "|" x[6]
+              if (x[10] == 1 && x[11] == 1 && (k in p) && f[k] != "fav") print $0 "|" p[k] }' \
+            "$RECORDS" "$TMP/status" | while IFS= read -r L; do
+                OLD="${L##*|}"
+                [ -f "$OLD" ] && echo "$L"
+            done > "$TMP/rerated"
+    fi
+    NNEW=$(wc -l < "$TMP/job_0")
+    NRR=$(wc -l < "$TMP/rerated")
+    NP=$(awk -F'|' '$1=="photo"' "$TMP/job_0" | wc -l); NV=$((NNEW - NP))
+    NFAV=$(awk -F'|' '$11==1' "$TMP/job_0" | wc -l)
+    AGE=$(( (NOW - S_TIME) / 60 ))
+    if [ "$AGE" -lt 60 ]; then AGO="$AGE min"; else AGO="$((AGE / 60)) h $((AGE % 60)) min"; fi
+
+    heading "Continuing «$S_EVENT»"
+    info "  Last import $AGO ago. For a new event: $PROG --new"
+    echo
+    if [ "$NNEW" -gt 0 ]; then
+        FT=""; [ "$NFAV" -gt 0 ] && FT=", ${YELLOW}★ $NFAV${RESET}"
+        echo "  New on the card:  $(plural "$NP" photo), $(plural "$NV" video)$FT"
+    fi
+    [ "$NRR" -gt 0 ] && echo "  Starred since the last import: ${YELLOW}★ $NRR${RESET}  ${DIM}(moved to ${FAV_FOLDER:-the event folder} with the star)${RESET}"
+    [ "$OLDER" -gt 0 ] && info "  $(plural "$OLDER" file) from before the event: left for later ($PROG --new)"
+    PLAN=0
+    if [ $((NNEW + NRR)) -eq 0 ]; then
+        ok "Nothing new on the card since the last import."
+    else
+        echo
+        if [ "$YES" -eq 1 ]; then A=y
+        else read -rp "${BOLD}Copy to «$S_EVENT»?${RESET} [Y/n] " A; fi
+        case "$A" in
+            n|N)
+                CONTINUE=0; PLAN=1; : > "$TMP/rerated" ;;
+            *)
+                MODE="${MODE_ARG:-$FAV_MODE}"
+                [ "$FAV_USE" = yes ] || MODE=all
+                if [ "$MODE" = ask ]; then
+                    if [ "$NFAV" -gt 0 ] && [ "$YES" -eq 0 ]; then
+                        read -rp "${BOLD}$NFAV favourite(s): [f]irst, [o]nly them, or [a]ll together?${RESET} [f] " A
+                        case "$A" in o|O) MODE=only ;; a|A) MODE=all ;; *) MODE=first ;; esac
+                    else MODE=first; fi
+                fi
+                [ "$NFAV" -eq 0 ] && [ "$MODE" = first ] && MODE=all
+                [ "$MODE" = only ] && ANY_ONLY=1
+                EVENTS+=("$S_EVENT"); WORKS+=("$S_WORK"); FIRSTS+=("$S_FIRST")
+                EVENT_FILES+=("$(echo "$S_EVENT" | tr ' ' '-')")
+                DATE_TEXTS+=("$(cut -d'|' -f6 "$TMP/job_0" | cut -c1-8 | sort -u | while read -r d; do nice_date "$d"; done | paste -sd ',' | sed 's/,/, /g')")
+                JOBMODES+=("$MODE")
+                JOBS=1 ;;
+        esac
+    fi
+fi
+
+
 # Ask "private or work?" (only when WORK_SPLIT is on). Prints 1 for work.
 ask_work() {
     local A
@@ -734,7 +837,7 @@ ask_work() {
     case "$A" in w|W) echo 1 ;; *) echo "" ;; esac
 }
 
-while true; do
+[ "$PLAN" -eq 1 ] && while true; do
     heading "On the card"
     NR=0
     while IFS='|' read -r D P V I F; do
@@ -824,9 +927,9 @@ while true; do
         [ -n "$WORK" ] && info "  Work: $WORK_DIR"
         read -rp "${BOLD}Event${RESET} (e.g. Holiday): " EVENT
     fi
-    if [ -z "$EVENT" ] || [[ "$EVENT" == */* ]]; then
+    if [ -z "$EVENT" ] || [[ "$EVENT" == */* ]] || [[ "$EVENT" == *\"* ]]; then
         echo
-        fail "You need to type an event name (without /)."
+        fail "You need to type an event name (without / or \")."
         continue
     fi
 
@@ -956,6 +1059,61 @@ copy_pass() {   # copy_pass PASS
     done
 }
 
+# Photos starred or protected after they were imported (session): copy the
+# new version (with the star) from the card, verify it, then move it into
+# the favourites folder and remove the old copy. Side files (.xmp, .srt)
+# next to the old copy move along.
+rerate_pass() {
+    local n=0 bad=0 T B M S L KEY P E SRT IMP FAV OLD DIR NEWDIR NEW TMPF STEM X
+    [ -s "$TMP/rerated" ] || return 0
+    heading "★ Starred since the last import"
+    while IFS='|' read -r T B M S L KEY P E SRT IMP FAV OLD; do
+        DIR=$(dirname "$OLD"); NEWDIR="$DIR"
+        [ -n "$FAV_FOLDER" ] && [ "$(basename "$DIR")" != "$FAV_FOLDER" ] && NEWDIR="$DIR/$FAV_FOLDER"
+        NEW="$NEWDIR/$(basename "$OLD")"
+        mkdir -p "$NEWDIR"
+        TMPF="$NEWDIR/.media-import-$$.tmp"
+        if cp --preserve=timestamps "$P" "$TMPF" && chmod u+w "$TMPF" && cmp -s "$P" "$TMPF" \
+                && mv -f "$TMPF" "$NEW"; then
+            if [ "$NEW" != "$OLD" ]; then
+                rm -f -- "$OLD"
+                STEM="${OLD%.*}"
+                for X in "$STEM".*; do [ -e "$X" ] && mv -n -- "$X" "$NEWDIR/"; done
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$SESSION" "$SESSION-r" "${EVENTS[0]}" "$B" "$M" "$S" "$L" "$T" "$KEY" "$NEW" "fav" >> "$RECORDS"
+            n=$((n + 1)); info "  ★ $(basename "$NEW")"
+        else
+            rm -f -- "$TMPF"
+            bad=$((bad + 1)); echo "$NEW (starred later)" >> "$TMP/errors"
+        fi
+    done < "$TMP/rerated"
+    echo
+    ok "$n photo(s) now in ${FAV_FOLDER:-the event folder} with their star."
+    ERRORS=$((ERRORS + bad))
+    RERATED_DONE=$n
+}
+
+# Save the session: the event goes on if you import again soon
+save_session() {
+    local last=$((JOBS - 1)) from
+    from=$(awk -F'\t' -v j="$last" '$3==j { k = substr($9,1,8) substr($9,10,6); if (m == "" || k < m) m = k } END { print m }' "$TMP/good")
+    if [ "$CONTINUE" -eq 1 ] && [ -n "$S_FROM" ] && { [ -z "$from" ] || [ "$S_FROM" \< "$from" ]; }; then
+        from="$S_FROM"
+    fi
+    [ -n "$from" ] || return 0
+    mkdir -p "$STATE"
+    {
+        echo "# media-import session – the last event, continued when you import"
+        echo "# again within SESSION_HOURS. Delete this file (or use --new) to stop it."
+        echo "S_EVENT=\"${EVENTS[$last]}\""
+        echo "S_FIRST=\"${FIRSTS[$last]}\""
+        echo "S_WORK=\"${WORKS[$last]}\""
+        echo "S_FROM=\"$from\""
+        echo "S_TIME=\"$(date +%s)\""
+    } > "$SESSIONF"
+}
+
 # Verify the copies of one pass and save them in the import history
 verify_pass() {   # verify_pass HEADING
     local CHECK i=0 BAD=0 SRC DST T B M S L KEY J KIND FAV
@@ -992,7 +1150,9 @@ verify_pass() {   # verify_pass HEADING
     PASS_CHECK=$CHECK; PASS_BAD=$BAD
 }
 
-if [ "$JOBS" -gt 0 ]; then
+if [ "$JOBS" -gt 0 ] && [ "$CONTINUE" -eq 1 ]; then
+    ANSWER=y        # already confirmed above
+elif [ "$JOBS" -gt 0 ]; then
     TOTAL=0
     heading "Ready to copy"
     for ((j=0; j<JOBS; j++)); do
@@ -1025,7 +1185,9 @@ if [ "$JOBS" -gt 0 ]; then
     info "  The originals stay on the card."
     echo
     read -rp "${BOLD}Copy everything now?${RESET} [y/N] " ANSWER
-
+fi
+RERATED_DONE=0
+if [ "$JOBS" -gt 0 ]; then
     if ! yes_answer "$ANSWER"; then
         echo
         info "Cancelled. Nothing has been copied."
@@ -1048,6 +1210,9 @@ if [ "$JOBS" -gt 0 ]; then
             fi
         fi
 
+        # Photos starred after an earlier import of this event
+        rerate_pass
+
         # Pass 2: the rest
         copy_pass rest
         if [ -s "$TMP/copied" ]; then
@@ -1060,15 +1225,18 @@ if [ "$JOBS" -gt 0 ]; then
             NP=$(awk -F'\t' -v j="$j" '$3==j && $8=="photo"' "$TMP/good" | wc -l)
             NV=$(awk -F'\t' -v j="$j" '$3==j && $8=="video"' "$TMP/good" | wc -l)
             NF=$(awk -F'\t' -v j="$j" '$3==j && $11=="fav"' "$TMP/good" | wc -l)
-            [ $((NP + NV)) -eq 0 ] && continue
+            RR=0; [ "$j" -eq 0 ] && RR="$RERATED_DONE"
+            [ $((NP + NV + RR)) -eq 0 ] && continue
             if [ "$ERRORS" -eq 0 ]; then RES="verified OK"; else RES="$ERRORS error(s)"; fi
             FL=""; [ "$NF" -gt 0 ] && FL="  ★ $NF"
+            [ "$RR" -gt 0 ] && FL="$FL  (★ $RR starred later)"
             printf '%s  %-20s %-11s %-10s  %s   %s%s\n' \
                 "$(date '+%Y-%m-%d %H:%M')" "${EVENTS[$j]}" "$(plural "$NP" photo)," "$(plural "$NV" video)" \
                 "${DATE_TEXTS[$j]}" "$RES" "$FL" >> "$LOGFILE"
         done
 
-        ALL=$(wc -l < "$TMP/good")
+        save_session
+        ALL=$(( $(wc -l < "$TMP/good") + RERATED_DONE ))
         if [ "$ERRORS" -eq 0 ]; then
             ok "Verification done: all $ALL files are OK."
             notify "Verification done: all $ALL files are OK."
@@ -1112,7 +1280,11 @@ if [ -z "$CARD_ARG" ] && command -v udisksctl >/dev/null; then
 fi
 if [ -n "$DEVICE" ]; then
     echo
-    read -rp "${BOLD}Eject the SD card now?${RESET} [y/N] " EJECT
+    if [ "$CONTINUE" -eq 1 ] && [ "${ERRORS:-0}" -eq 0 ]; then
+        EJECT=y; info "  Ejecting the card (the event continues next time) ..."
+    else
+        read -rp "${BOLD}Eject the SD card now?${RESET} [y/N] " EJECT
+    fi
     if yes_answer "$EJECT"; then
         cd "$HOME" || exit 1
         echo

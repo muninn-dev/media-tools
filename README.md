@@ -64,6 +64,8 @@ The first time you run `media-import` or `media-organize`, they ask:
 7. Favourites from the camera: which photos count (stars, protected or
    both), the subfolder for them, and what to do when there are favourites
    on the card (see [Favourites](#favourites-rated-or-protected-in-the-camera))
+8. How long an event goes on when you import several times (default 4
+   hours, see [Several imports](#several-imports-from-one-event))
 
 The answers are saved in `~/.config/media-tools/config`. To change them:
 
@@ -89,6 +91,8 @@ media-import                   # find the SD card and start
 media-import --card FOLDER     # a card mounted elsewhere, or any folder
 media-import --all             # this run: everything together
 media-import --favourites-first / --favourites-only
+media-import --new             # start a new event now
+media-import --yes             # continue the last event without asking
 media-import --sort-exports    # sort edited photos next to their originals
 media-import --stats           # statistics per camera and lens
 media-import --help
@@ -143,6 +147,34 @@ example during a break in a match. `media-import` sees them as favourites:
 - If the card is locked (the lock switch on the SD card), every file looks
   protected, so protection is not used then; stars still are.
 - `--stats` shows how many of your files were favourites.
+
+### Several imports from one event
+
+At a football match, a wedding or a festival you may import 1–10 times. If
+you import again within 4 hours of the last import (`SESSION_HOURS`), the
+event simply continues:
+
+```
+── Continuing «Match» ──────────────────────────
+  Last import 13 min ago. For a new event: media-import --new
+  New on the card:  312 photos, 2 videos, ★ 14
+  Starred since the last import: ★ 3  (moved to Picks with the star)
+
+Copy to «Match»? [Y/n]
+```
+
+- One Enter: only the files that are new on the card are copied, to the
+  same folder, favourites first. `--yes` skips the question.
+- Photos you starred or protected in the camera *after* they were imported
+  are copied again with the star, verified, and moved to `Picks/`. Side
+  files next to the old copy (`.xmp`, `.srt`) move along. If you already
+  added the old copy to a photo editor, the editor will see it as moved.
+- When everything is verified, the SD card is ejected, so it can go straight
+  back into the camera.
+- Files on the card from before the event are left for later
+  (`media-import --new`). The time window moves with every import, and also
+  works past midnight.
+- Answer `n` to get the normal date list instead.
 
 ## media-organize
 

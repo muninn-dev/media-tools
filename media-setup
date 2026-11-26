@@ -8,7 +8,7 @@
 # Copyright (c) 2026 Sturla Martin Kolding
 # License: MIT (see the LICENSE file)
 
-VERSION="1.1"
+VERSION="1.2"
 PROG="media-setup"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/media-tools"
 CONFIG="$CONFIG_DIR/config"
@@ -75,11 +75,12 @@ FAV_MIN_RATING="1"
 FAV_PROTECTED="yes"
 FAV_FOLDER="Picks"
 FAV_MODE="first"
+SESSION_HOURS="4"
 
 KEYS="IMPORT_ROOT ARCHIVE_ROOT SPLIT_PHOTO_VIDEO PHOTO_DIR VIDEO_DIR EXPORT_DIR
       BRAND_FOLDERS OWN_MODELS OTHER_DIR FOLDER_LEVEL FILE_TYPES WORK_SPLIT WORK_DIR
       NOTIFY UTC_BRANDS EXPORT_INBOX EXPORT_ROOT CARD_ROOT
-      FAV_USE FAV_MIN_RATING FAV_PROTECTED FAV_FOLDER FAV_MODE"
+      FAV_USE FAV_MIN_RATING FAV_PROTECTED FAV_FOLDER FAV_MODE SESSION_HOURS"
 
 # Lines like KEY="value". The file is read, never run.
 if [ -f "$CONFIG" ]; then
@@ -268,6 +269,16 @@ if [ "$FAV_USE" = yes ]; then
     info "  You can override it for one run: media-import --all / --favourites-first / --favourites-only"
 fi
 
+heading "7. Several imports from one event"
+info "  At a match, a wedding or a festival you may import several times."
+info "  If you import again within this time, the same event continues: only the"
+info "  new files are copied, to the same folder, after one Enter."
+while true; do
+    ask SESSION_HOURS "Continue the same event for how many hours? (0 = never)"
+    [[ "$SESSION_HOURS" =~ ^[0-9]+$ ]] && [ "$SESSION_HOURS" -le 72 ] && break
+    fail "Answer a number of hours from 0 to 72."
+done
+
 # --- Summary --------------------------------------------------------------
 IR="$IMPORT_ROOT"; AR="$ARCHIVE_ROOT"
 if [ "$SPLIT_PHOTO_VIDEO" = yes ]; then PR="$IR/$PHOTO_DIR"; VR="$IR/$VIDEO_DIR"; else PR="$IR"; VR="$IR"; fi
@@ -288,6 +299,8 @@ if [ "$FAV_USE" = yes ]; then
 else
     echo "  Favourites: not used"
 fi
+if [ "$SESSION_HOURS" -gt 0 ]; then echo "  Same event: when you import again within $SESSION_HOURS hour(s)"
+else echo "  Same event: off"; fi
 echo "  Archive for media-organize: $AR"
 echo
 read -rp "${BOLD}Save these settings?${RESET} [Y/n] " A || exit 1
@@ -338,6 +351,9 @@ FAV_MIN_RATING="$FAV_MIN_RATING"
 FAV_PROTECTED="$FAV_PROTECTED"
 FAV_FOLDER="$FAV_FOLDER"
 FAV_MODE="$FAV_MODE"
+
+# Import again within this many hours: the same event continues (0 = off)
+SESSION_HOURS="$SESSION_HOURS"
 
 # Advanced (not asked by media-setup)
 # NOTIFY: off = no desktop notification
