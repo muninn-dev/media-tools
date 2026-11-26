@@ -66,6 +66,9 @@ The first time you run `media-import` or `media-organize`, they ask:
    on the card (see [Favourites](#favourites-rated-or-protected-in-the-camera))
 8. How long an event goes on when you import several times (default 4
    hours, see [Several imports](#several-imports-from-one-event))
+9. Backup folder on an external disk, your name for the copyright notice,
+   and whether to make JPGs of the favourites, ready to send (see
+   [In the background](#in-the-background-after-an-import))
 
 The answers are saved in `~/.config/media-tools/config`. To change them:
 
@@ -93,6 +96,8 @@ media-import --all             # this run: everything together
 media-import --favourites-first / --favourites-only
 media-import --new             # start a new event now
 media-import --yes             # continue the last event without asking
+media-import --verify          # compare every copy with the card before ejecting
+media-import --backup          # copy the archive to the external disk now
 media-import --sort-exports    # sort edited photos next to their originals
 media-import --stats           # statistics per camera and lens
 media-import --help
@@ -102,14 +107,53 @@ media-import --help
 2. Run `media-import`. It lists the dates on the card.
 3. Pick the dates that belong to one event (for example `1-3` or `1 2 4`) and
    type a name for it. Repeat for more events.
-4. Confirm. Everything is copied, and then every copy is compared byte for
-   byte with the original. The originals stay on the card.
-5. It tells you whether everything on the card is imported, so you know when
-   the card is safe to format.
+4. Confirm. It checks that there is enough space (one line), then copies
+   everything. The originals stay on the card.
+5. It tells you whether everything on the card is imported. The card can be
+   ejected right away; the copies are checked in the background.
+
+### Fast copying, checked afterwards
+
+The SD card is the slow part, so it is read only once: a checksum is made
+while each file is copied. Then the card can go back into the camera, while
+the copies are read back from the disk and checked against the checksums in
+the background. You get a desktop notification when that is done. **Wait
+for it before you format the card.** A bad copy is renamed to `.bad` and
+copied again at the next import.
+
+`media-import --verify` compares every copy with the card before the card is
+ejected instead – slower, for when you want to be certain on the spot.
+
+### In the background after an import
+
+1. **JPGs to send**: each favourite as a JPG in `~/Pictures/Send/Event/`. For
+   RAW files this is the full-size JPG preview the camera stores in the file,
+   so it takes a few seconds and looks like the photo on the camera screen
+   (no editing). `SEND_JPG`, `SEND_ROOT`
+2. **The check** of the copies (see above).
+3. **Copyright**: `© {year} {creator}`, where `{year}` is the year the photo
+   was taken – so it is always right, also in January. For RAW files it is
+   written to an `.xmp` file next to the photo (the RAW file itself is not
+   changed), together with the camera's stars, since editors that read the
+   `.xmp` file use it instead of the stars in the RAW file. JPG files get it
+   inside the file. `CREATOR`, `COPYRIGHT` (only when `CREATOR` is set)
+4. **Backup**: when the external disk is connected, the whole import folder
+   is copied there with `rsync`: new and changed files only (also `.xmp`
+   files from your photo editor). Nothing is ever deleted on the backup disk.
+   Photos that `media-import` moves (to `Picks/`) are moved there too. Run
+   `media-import --backup` at any time, for example after editing.
+   `BACKUP_ROOT`
+
+The backup folder must be confirmed once (`media-setup` or
+`media-import --backup`). This marks it with a small file
+`.media-tools-backup`, so a backup never goes to an empty folder on the
+computer itself when the disk is not connected.
 
 Notes:
 
 - If a photo exists as both RAW and JPG, only the RAW file is imported.
+- Tools used: `exiftool`, plus `rsync`, `b2sum`, `flock` and `setsid`, which
+  most Linux systems have.
 - DJI subtitle files (`.SRT`) are copied along with their video.
 - Files that are already imported are skipped, even if you have moved them
   since. The import history is kept in `~/.local/state/media-tools/`.

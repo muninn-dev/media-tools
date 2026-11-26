@@ -9,6 +9,13 @@
 # License: MIT (see --copyright or the end of this comment)
 #
 # Changelog:
+#   1.3  Faster: the card is read once (a checksum is made while copying),
+#        and the copies are checked in the background after the card is
+#        ejected. --verify compares with the card first, as before.
+#        In the background: JPGs of the favourites ready to send
+#        (SEND_ROOT), copyright with the right year (CREATOR, COPYRIGHT),
+#        and a copy to an external disk when it is connected (BACKUP_ROOT,
+#        also: media-import --backup). Free space is checked before copying.
 #   1.2  Sessions: importing again within SESSION_HOURS (default 4) continues
 #        the same event – one Enter, and only the new files are copied.
 #        Photos starred or protected after they were imported are moved to
@@ -52,7 +59,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-VERSION="1.2"
+VERSION="1.3"
 AUTHOR="Sturla Martin Kolding"
 PROG="media-import"
 
@@ -81,6 +88,11 @@ FAV_PROTECTED="yes"    # protected (locked) photos count as favourites
 FAV_FOLDER="Picks"     # subfolder in the event folder ("" = none)
 FAV_MODE="first"       # first | only | all | ask
 SESSION_HOURS="4"      # import again within this time: same event (0 = off)
+BACKUP_ROOT=""         # a folder on an external disk: copy there when connected
+CREATOR=""             # your name, for copyright (empty = not written)
+COPYRIGHT="© {year} {creator}"   # {year} = the year the photo was taken
+SEND_JPG="yes"         # JPG of each favourite, ready to send
+SEND_ROOT="$HOME/Pictures/Send"  # ... in SEND_ROOT/Event/
 
 # Read KEY="value" lines from the settings file (the file is read, never run)
 load_config() {
@@ -93,7 +105,7 @@ load_config() {
             IMPORT_ROOT|SPLIT_PHOTO_VIDEO|PHOTO_DIR|VIDEO_DIR|BRAND_FOLDERS|OWN_MODELS|\
             OTHER_DIR|FOLDER_LEVEL|FILE_TYPES|WORK_SPLIT|WORK_DIR|NOTIFY|UTC_BRANDS|\
             EXPORT_INBOX|EXPORT_ROOT|CARD_ROOT|FAV_USE|FAV_MIN_RATING|FAV_PROTECTED|\
-            FAV_FOLDER|FAV_MODE|SESSION_HOURS) ;;
+            FAV_FOLDER|FAV_MODE|SESSION_HOURS|BACKUP_ROOT|CREATOR|COPYRIGHT|SEND_JPG|SEND_ROOT) ;;
             *) continue ;;
         esac
         case "$val" in "~") val="$HOME" ;; "~/"*) val="$HOME/${val:2}" ;; esac
@@ -205,6 +217,9 @@ Usage:
   $PROG --favourites-only   This run: only the favourites
   $PROG --new          Start a new event, even if the last import was recent
   $PROG --yes          Continue the last event without asking
+  $PROG --verify       Compare every copy with the card before it is ejected
+                       (slower; normally the copies are checked afterwards)
+  $PROG --backup       Copy the archive to the external disk now
   $PROG --setup        Change the settings (runs media-setup)
   $PROG --sort-exports Sort edited photos from the export inbox
                        into the same folders as their originals
@@ -247,6 +262,25 @@ Favourites (rated or protected in the camera):
   "first": the favourites are copied and verified first, so you can start
   editing or sending them, then the rest follows. "only": the rest stays on
   the card (import it later with --all, it goes to the same event folder).
+
+Fast copying and the check afterwards:
+  The card is read once: a checksum is made while each file is copied. Then
+  the card can be ejected, and the copies are read back from the disk and
+  checked against the checksums in the background. You get a notification.
+  Wait for it before you format the card. --verify checks against the card
+  before ejecting instead.
+
+In the background after an import:
+  1. Favourites as JPG, ready to send, in $SEND_ROOT/Event/
+     (the JPG preview stored in the RAW file; a few seconds)    SEND_JPG
+  2. The check of the copies
+  3. Copyright: "$COPYRIGHT" with {year} = the year the photo was taken, as
+     an .xmp file next to RAW files (the RAW file is not changed), and
+     inside JPG files. Only when CREATOR is set.          CREATOR, COPYRIGHT
+  4. A copy of $IMPORT_ROOT to the external disk, when it is connected:
+     ${BACKUP_ROOT:-(not set)}
+     New and changed files are copied; nothing is ever deleted there.
+     Run $PROG --backup at any time, e.g. after editing.     BACKUP_ROOT
 
 Several imports from one event (sessions):
   If you import again within $SESSION_HOURS hour(s) of the last import, the same
@@ -461,10 +495,208 @@ sort_exports() {
     rm -rf "$tmp"
 }
 
+# --- Work done in the background after an import ---------------------------
+LOCKF="$STATE/records.lock"
+with_lock() { mkdir -p "$STATE"; { flock 9; "$@"; } 9> "$LOCKF"; }
+add_records() { cat "$1" >> "$RECORDS"; }
+human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1 bytes"; }
+free_bytes() {   # free space for the folder (or its nearest existing parent)
+    local d="$1"
+    while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
+    df -B1 --output=avail "$d" 2>/dev/null | tail -n 1 | tr -d ' '
+}
+
+# The copyright text as an exiftool value: {year} = the year the photo was taken
+copyright_value() {
+    local y='${DateTimeOriginal;DateFmt("%Y")}' c="${CREATOR//\$/\$\$}" t="${COPYRIGHT//\$/\$\$}"
+    t="${t//"{creator}"/$c}"
+    printf '%s' "${t//"{year}"/$y}"
+}
+
+# Copyright and creator for the archive copies listed in $1 (one path per line).
+# RAW: an .xmp file next to it, with the camera's stars (editors that read the
+# .xmp file then still see them). JPG/HEIC/PNG: written into the file.
+write_copyright() {
+    [ -n "$CREATOR" ] && [ -s "$1" ] || return 0
+    local v f e x; local -a raw=() side=() emb=()
+    v=$(copyright_value)
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        e="${f##*.}"; e="${e^^}"
+        if [[ " $RAW_EXT " == *" $e "* ]]; then
+            if [ -f "${f%.*}.xmp" ]; then side+=("$f"); else raw+=("$f"); fi
+        elif [[ " $JPG_EXT PNG " == *" $e "* ]]; then emb+=("$f"); fi
+    done < "$1"
+    [ "${#raw[@]}" -gt 0 ] && exiftool -q -q -tagsfromfile @ -XMP-xmp:Rating \
+        "-XMP-dc:Rights<$v" "-XMP-dc:Creator=$CREATOR" -o '%d%f.xmp' "${raw[@]}"
+    for f in "${side[@]}"; do      # an .xmp file is there already: only add what is missing
+        x="${f%.*}.xmp"
+        exiftool -q -q -overwrite_original -wm cg -tagsfromfile "$f" "-XMP-dc:Rights<$v" \
+            "-XMP-dc:Creator=$CREATOR" "$x"
+    done
+    [ "${#emb[@]}" -gt 0 ] && exiftool -q -q -overwrite_original "-XMP-dc:Rights<$v" \
+        "-EXIF:Copyright<$v" "-XMP-dc:Creator=$CREATOR" "-EXIF:Artist=$CREATOR" "${emb[@]}"
+    return 0
+}
+
+# JPGs of the favourites, ready to send: $1 event  $2 list of archive paths.
+# For RAW files the JPG preview stored in the file is used (full size, as
+# the camera shows it). Prints the number of JPGs made.
+make_send() {
+    local dir="$SEND_ROOT/$1" f e out tmp n=0 v
+    [ "$SEND_JPG" = yes ] && [ -s "$2" ] || { echo 0; return 0; }
+    mkdir -p "$dir" || { echo 0; return 0; }
+    v=$(copyright_value)
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        e="${f##*.}"; e="${e^^}"
+        out="$dir/$(basename "${f%.*}").jpg"; tmp="$dir/.part-$$.jpg"
+        [ -e "$out" ] && continue
+        if [[ " $RAW_EXT " == *" $e "* ]]; then
+            exiftool -q -q -b -PreviewImage "$f" > "$tmp"
+            [ -s "$tmp" ] || exiftool -q -q -b -JpgFromRaw "$f" > "$tmp"
+            [ -s "$tmp" ] && exiftool -q -q -overwrite_original -tagsfromfile "$f" -all:all "$tmp"
+        elif [ "$e" = JPG ] || [ "$e" = JPEG ]; then
+            cp -- "$f" "$tmp"
+        else
+            continue
+        fi
+        if [ -s "$tmp" ]; then
+            [ -n "$CREATOR" ] && exiftool -q -q -overwrite_original "-EXIF:Copyright<$v" \
+                "-XMP-dc:Rights<$v" "-EXIF:Artist=$CREATOR" "-XMP-dc:Creator=$CREATOR" "$tmp"
+            mv -f -- "$tmp" "$out" && n=$((n + 1))
+        fi
+        rm -f -- "$tmp"
+    done < "$2"
+    echo "$n"
+}
+
+# Read each copy back from the disk (not from memory, where possible) and
+# compare with the checksum made while copying. $1: list hash<TAB>path.
+# A bad copy is renamed to .bad (and forgotten), so the next import copies
+# it again. Sets CHECK_OK, CHECK_BAD; the bad paths are in $2.
+check_copies() {
+    local h p got; CHECK_OK=0; CHECK_BAD=0; : > "$2"
+    while IFS=$'\t' read -r h p; do
+        [ -n "$p" ] || continue
+        got=$(set -o pipefail; dd if="$p" iflag=direct bs=4M status=none 2>/dev/null | b2sum) \
+            || got=$(b2sum < "$p" 2>/dev/null)
+        if [ "${got%% *}" = "$h" ]; then
+            CHECK_OK=$((CHECK_OK + 1))
+        else
+            CHECK_BAD=$((CHECK_BAD + 1)); echo "$p" >> "$2"
+            [ -e "$p" ] && mv -f -- "$p" "$p.bad"
+        fi
+    done < "$1"
+    if [ "$CHECK_BAD" -gt 0 ]; then    # forget them, so they are imported again
+        with_lock awk -F'\t' 'FILENAME==ARGV[1] { bad[$0]=1; next } !($10 in bad)' \
+            "$2" "$RECORDS" > "$RECORDS.new" && with_lock mv -f "$RECORDS.new" "$RECORDS"
+    fi
+}
+
+# Copy the archive to the external disk: new and changed files, never deleting
+# anything there. $1: moves made on this computer (old<TAB>new), done on the
+# disk too.  $2: 1 = interactive (asks, shows progress).  Sets BACKUP_RESULT.
+run_backup() {
+    local moves="$1" inter="$2" old new ro rn x need avail mark
+    BACKUP_RESULT=""
+    if [ -z "$BACKUP_ROOT" ]; then
+        BACKUP_RESULT="no backup disk set"
+        [ "$inter" = 1 ] && fail "No backup disk set. Run media-setup to choose one."
+        return 0
+    fi
+    if [ ! -d "$BACKUP_ROOT" ]; then
+        BACKUP_RESULT="backup disk not connected"
+        [ "$inter" = 1 ] && fail "Not connected: $BACKUP_ROOT"
+        return 0
+    fi
+    mark="$BACKUP_ROOT/.media-tools-backup"
+    if [ ! -f "$mark" ]; then
+        if [ "$inter" = 1 ]; then
+            read -rp "${BOLD}Use $BACKUP_ROOT as the backup of $IMPORT_ROOT?${RESET} [y/N] " x
+            yes_answer "$x" || { info "  Nothing was copied."; return 0; }
+            echo "media-tools backup of $IMPORT_ROOT" > "$mark" || return 1
+        else
+            BACKUP_RESULT="backup folder not confirmed yet (run $PROG --backup once)"
+            return 0
+        fi
+    fi
+    [ -d "$IMPORT_ROOT" ] || return 0
+    if ! command -v rsync >/dev/null; then
+        BACKUP_RESULT="rsync is not installed (sudo apt install rsync)"
+        [ "$inter" = 1 ] && fail "$BACKUP_RESULT"
+        return 1
+    fi
+    if [ -n "$moves" ] && [ -s "$moves" ]; then        # e.g. photos moved to Picks/
+        while IFS=$'\t' read -r old new; do
+            ro="$BACKUP_ROOT/${old#"$IMPORT_ROOT"/}"; rn="$BACKUP_ROOT/${new#"$IMPORT_ROOT"/}"
+            [ -f "$ro" ] && [ "$ro" != "$rn" ] || continue
+            mkdir -p "$(dirname "$rn")" && mv -n -- "$ro" "$rn"
+            for x in "${ro%.*}".*; do [ -e "$x" ] && mv -n -- "$x" "$(dirname "$rn")/"; done
+        done < "$moves"
+    fi
+    need=$(rsync -a --dry-run --stats --exclude='*.bad' --exclude='.part-*' --exclude='.media-import-*' \
+        "$IMPORT_ROOT/" "$BACKUP_ROOT/" 2>/dev/null | awk -F': ' '/^Total transferred file size/ { gsub(/[^0-9]/, "", $2); print $2 }')
+    avail=$(free_bytes "$BACKUP_ROOT")
+    if [ -n "$need" ] && [ -n "$avail" ] && [ "$need" -gt "$avail" ]; then
+        BACKUP_RESULT="NOT enough space on the backup disk ($(human "$need") needed, $(human "$avail") free)"
+        [ "$inter" = 1 ] && fail "$BACKUP_RESULT"
+        return 1
+    fi
+    local -a prog=(); [ "$inter" = 1 ] && prog=(--info=progress2)
+    if rsync -a "${prog[@]}" --exclude='*.bad' --exclude='.part-*' --exclude='.media-import-*' \
+            "$IMPORT_ROOT/" "$BACKUP_ROOT/"; then
+        BACKUP_RESULT="backup done ($(human "${need:-0}") copied)"
+        [ "$inter" = 1 ] && { echo; ok "Backup done: $(human "${need:-0}") copied to $BACKUP_ROOT"; }
+    else
+        BACKUP_RESULT="backup FAILED – run $PROG --backup"
+        [ "$inter" = 1 ] && fail "The backup failed. Run $PROG --backup again."
+        return 1
+    fi
+}
+
+# The background job after an import: media-import --background JOBFILE
+#   E<TAB>event   S<TAB>favourite to send   V<TAB>hash<TAB>path (check)
+#   C<TAB>path (copyright)   M<TAB>old<TAB>new (moved, for the backup)
+background_main() {
+    local job="$1" ev nsend parts msg
+    [ -f "$job" ] || exit 1
+    mkdir -p "$STATE"; echo $$ > "$STATE/background.pid"
+    echo "== $(date '+%Y-%m-%d %H:%M:%S')  $job"
+    ev=$(awk -F'\t' '$1=="E" { print $2; exit }' "$job")
+    awk -F'\t' '$1=="S" { print $2 }' "$job" > "$job.s"
+    awk -F'\t' -v OFS='\t' '$1=="V" { print $2, $3 }' "$job" > "$job.v"
+    awk -F'\t' -v OFS='\t' '$1=="M" { print $2, $3 }' "$job" > "$job.m"
+
+    nsend=$(make_send "$ev" "$job.s")
+    [ "$nsend" -gt 0 ] && notify "Ready to send: $nsend JPG(s) in $SEND_ROOT/$ev"
+
+    check_copies "$job.v" "$job.bad"
+    awk -F'\t' '$1=="C" { print $2 }' "$job" | grep -vxF -f "$job.bad" > "$job.c" || true
+    write_copyright "$job.c"
+    run_backup "$job.m" 0
+
+    if [ "$CHECK_BAD" -eq 0 ] && [ "$CHECK_OK" -eq 0 ]; then
+        msg="Done."
+    elif [ "$CHECK_BAD" -eq 0 ]; then
+        msg="Check done: all $CHECK_OK copies are OK."
+    else
+        msg="WARNING: $CHECK_BAD bad copies (renamed to .bad). Import again before you format the card!"
+    fi
+    parts="$msg"; [ -n "$BACKUP_RESULT" ] && [ "$BACKUP_RESULT" != "no backup disk set" ] && parts="$parts Backup: $BACKUP_RESULT."
+    notify "$parts"
+    echo "$parts"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHECK_OK" "$CHECK_BAD" "$nsend" "$BACKUP_RESULT" > "$STATE/last-check"
+    printf '%s  %-20s background: %s%s\n' "$(date '+%Y-%m-%d %H:%M')" "$ev" \
+        "$msg" "${BACKUP_RESULT:+ $BACKUP_RESULT}" >> "$LOGFILE"
+    rm -f -- "$job" "$job.s" "$job.v" "$job.m" "$job.c" "$job.bad" "$STATE/background.pid"
+}
+
 # --- Command line options ------------------------------------------------
-CARD_ARG=""; NEXT_CARD=0; MODE_ARG=""; NEW_SESSION=0; YES=0
+CARD_ARG=""; NEXT_CARD=0; MODE_ARG=""; NEW_SESSION=0; YES=0; VERIFY_FULL=0; BG_JOB=""; NEXT_BG=0; DO_BACKUP=0
 for ARG in "$@"; do
     if [ "$NEXT_CARD" -eq 1 ]; then CARD_ARG="${ARG%/}"; NEXT_CARD=0; continue; fi
+    if [ "$NEXT_BG" -eq 1 ]; then BG_JOB="$ARG"; NEXT_BG=0; continue; fi
     case "$ARG" in
         -v|--version)          echo "$PROG $VERSION"; exit 0 ;;
         -h|--help)             show_help; exit 0 ;;
@@ -479,6 +711,9 @@ for ARG in "$@"; do
         --all)                 MODE_ARG="all" ;;
         --new)                 NEW_SESSION=1 ;;
         --yes|-y)              YES=1 ;;
+        --verify)              VERIFY_FULL=1 ;;
+        --backup)              DO_BACKUP=1 ;;
+        --background)          NEXT_BG=1 ;;
         --favourites-first|--favorites-first) MODE_ARG="first" ;;
         --favourites-only|--favorites-only)   MODE_ARG="only" ;;
         *)  echo "Unknown option: $ARG"; echo; show_help; exit 1 ;;
@@ -498,7 +733,13 @@ if [ "$HAVE_CONFIG" -eq 0 ]; then
     derive_settings
 fi
 
+if [ -n "$BG_JOB" ]; then background_main "$BG_JOB"; exit 0; fi
 if [ "${SORT_EXPORTS:-0}" -eq 1 ]; then sort_exports; exit 0; fi
+if [ "$DO_BACKUP" -eq 1 ]; then
+    echo; echo "${BOLD}💾 $PROG $VERSION – backup${RESET}"; echo
+    info "  $IMPORT_ROOT  →  ${BACKUP_ROOT:-(not set)}"; echo
+    run_backup "" 1; echo; exit $?
+fi
 
 if [ -z "$PHOTO_EXT$VIDEO_EXT" ]; then
     fail "No file types chosen. Run $PROG --setup."; exit 1
@@ -509,6 +750,19 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo
 echo "${BOLD}📷 $PROG ${VERSION}${RESET}"
+if [ -f "$STATE/background.pid" ] && kill -0 "$(cat "$STATE/background.pid" 2>/dev/null)" 2>/dev/null; then
+    info "  (The last import is still being checked in the background.)"
+elif [ -f "$STATE/last-check" ]; then
+    IFS=$'\t' read -r LC_T LC_OK LC_BAD LC_SEND LC_BACKUP < "$STATE/last-check"
+    if [ "${LC_BAD:-0}" -gt 0 ]; then
+        fail "Last import: $LC_BAD bad copies – they are imported again now."
+    elif [ "${LC_OK:-0}" -gt 0 ]; then
+        ok "Last import: all $LC_OK copies checked OK${LC_BACKUP:+, $LC_BACKUP}."
+    elif [ -n "$LC_BACKUP" ]; then
+        ok "Last import: $LC_BACKUP."
+    fi
+    mv -f "$STATE/last-check" "$STATE/last-check.shown"
+fi
 
 # --- 0. Check that required programs are installed -----------------------
 if ! command -v exiftool >/dev/null; then
@@ -717,9 +971,12 @@ update_status() {
         [ "$VIDEO_ROOT" != "$PHOTO_ROOT" ] && ROOTS+=("$VIDEO_ROOT")
         for R in "${ROOTS[@]}"; do
             [ -d "$R" ] || continue
-            find "$R" -type f -printf '%P\n' | awk -F'/' -v vid="$ALL_VIDEO_EXT" -v brands="$BRAND_FOLDERS" '
-                BEGIN { n = split(vid, a, " "); for (i=1; i<=n; i++) isvid[a[i]] = 1 }
-                { f = $NF; e = f; sub(/.*\./, "", e); t = (toupper(e) in isvid) ? "video" : "photo"
+            # only real photo/video files count (not .xmp, .srt or .bad copies)
+            find "$R" -type f -printf '%P\n' | awk -F'/' -v vid="$ALL_VIDEO_EXT" -v all="$ALL_KNOWN_EXT" -v brands="$BRAND_FOLDERS" '
+                BEGIN { n = split(vid, a, " "); for (i=1; i<=n; i++) isvid[a[i]] = 1
+                        n = split(all, a, " "); for (i=1; i<=n; i++) known[a[i]] = 1 }
+                { f = $NF; e = f; sub(/.*\./, "", e); e = toupper(e); if (!(e in known)) next
+                  t = (e in isvid) ? "video" : "photo"
                   b = (brands == "yes" && NF >= 4) ? $1 : "*"
                   if (match(f, /^[0-9]{8}-[0-9]{6}-[0-9]+-/)) print t "|" b "|" substr(f, 1, RLENGTH-1) }'
         done
@@ -744,6 +1001,7 @@ update_status
 JOBS=0
 EVENTS=(); EVENT_FILES=(); DATE_TEXTS=(); FIRSTS=(); WORKS=(); JOBMODES=()
 ANY_ONLY=0
+: > "$TMP/rerated"
 
 # =========================================================================
 #  Session: importing again soon after the last import continues that event
@@ -1013,10 +1271,19 @@ pass_files() {
     esac
 }
 
-# Copy one pass into the archive; the copies are listed in $TMP/copied
+# Copy a file and print the checksum of what was read: the card is read once
+copy_hash() {   # copy_hash SRC DST
+    local h
+    h=$(set -o pipefail; tee -- "$2" < "$1" | b2sum) || { rm -f -- "$2"; return 1; }
+    touch -r "$1" -- "$2" 2>/dev/null
+    echo "${h%% *}"
+}
+
+# Copy one pass into the archive; the copies are listed in $TMP/copied:
+#   src dst type brand model serial lens key job kind fav hash   (tab-separated)
 copy_pass() {   # copy_pass PASS
     : > "$TMP/copied"
-    local j COUNT i DONE SKIPPED FOLDER DST SDST T B M S L KEY P E SRT IMP FAV TITLE
+    local j COUNT i DONE SKIPPED FOLDER DST SDST T B M S L KEY P E SRT IMP FAV TITLE H
     for ((j=0; j<JOBS; j++)); do
         pass_files "$j" "$1" > "$TMP/pass_$j"
         COUNT=$(wc -l < "$TMP/pass_$j")
@@ -1033,22 +1300,20 @@ copy_pass() {   # copy_pass PASS
             DST="$FOLDER/$KEY-${EVENT_FILES[$j]}.$E"
             if [ -e "$DST" ]; then
                 SKIPPED=$((SKIPPED + 1))
-            else
-                # chmod: a photo protected in the camera is read-only on the card,
-                # and cp would make the copy read-only too
-                cp --preserve=timestamps "$P" "$DST" && chmod u+w "$DST" && {
-                    DONE=$((DONE + 1))
-                    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                        "$P" "$DST" "$T" "$B" "$M" "$S" "$L" "$KEY" "$j" "media" "$FAV" >> "$TMP/copied"
-                }
+            elif H=$(copy_hash "$P" "$DST"); then
+                DONE=$((DONE + 1))
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "$P" "$DST" "$T" "$B" "$M" "$S" "$L" "$KEY" "$j" "media" "$FAV" "$H" >> "$TMP/copied"
                 # The subtitle file (.SRT) follows its video
                 if [ "$SRT" != "-" ]; then
                     SDST="${DST%.*}.${SRT##*.}"
-                    if [ ! -e "$SDST" ] && cp --preserve=timestamps "$SRT" "$SDST" && chmod u+w "$SDST"; then
-                        printf '%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t%s\t%s\n' \
-                            "$SRT" "$SDST" "$j" "srt" "$FAV" >> "$TMP/copied"
+                    if [ ! -e "$SDST" ] && H=$(copy_hash "$SRT" "$SDST"); then
+                        printf '%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t%s\t%s\t%s\n' \
+                            "$SRT" "$SDST" "$j" "srt" "$FAV" "$H" >> "$TMP/copied"
                     fi
                 fi
+            else
+                fail "Could not copy: $P"; echo "$DST" >> "$TMP/errors"; ERRORS=$((ERRORS + 1))
             fi
             progress "$i" "$COUNT" "Copying"
         done < "$TMP/pass_$j"
@@ -1060,13 +1325,14 @@ copy_pass() {   # copy_pass PASS
 }
 
 # Photos starred or protected after they were imported (session): copy the
-# new version (with the star) from the card, verify it, then move it into
+# new version (with the star) from the card, check it, then move it into
 # the favourites folder and remove the old copy. Side files (.xmp, .srt)
 # next to the old copy move along.
 rerate_pass() {
-    local n=0 bad=0 T B M S L KEY P E SRT IMP FAV OLD DIR NEWDIR NEW TMPF STEM X
+    local n=0 bad=0 T B M S L KEY P E SRT IMP FAV OLD DIR NEWDIR NEW TMPF X
     [ -s "$TMP/rerated" ] || return 0
     heading "★ Starred since the last import"
+    : > "$TMP/rr_records"
     while IFS='|' read -r T B M S L KEY P E SRT IMP FAV OLD; do
         DIR=$(dirname "$OLD"); NEWDIR="$DIR"
         [ -n "$FAV_FOLDER" ] && [ "$(basename "$DIR")" != "$FAV_FOLDER" ] && NEWDIR="$DIR/$FAV_FOLDER"
@@ -1077,17 +1343,19 @@ rerate_pass() {
                 && mv -f "$TMPF" "$NEW"; then
             if [ "$NEW" != "$OLD" ]; then
                 rm -f -- "$OLD"
-                STEM="${OLD%.*}"
-                for X in "$STEM".*; do [ -e "$X" ] && mv -n -- "$X" "$NEWDIR/"; done
+                for X in "${OLD%.*}".*; do [ -e "$X" ] && mv -n -- "$X" "$NEWDIR/"; done
+                printf 'M\t%s\t%s\n' "$OLD" "$NEW" >> "$TMP/bgjob"
             fi
+            printf 'S\t%s\nC\t%s\n' "$NEW" "$NEW" >> "$TMP/bgjob"
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "$SESSION" "$SESSION-r" "${EVENTS[0]}" "$B" "$M" "$S" "$L" "$T" "$KEY" "$NEW" "fav" >> "$RECORDS"
+                "$SESSION" "$SESSION-r" "${EVENTS[0]}" "$B" "$M" "$S" "$L" "$T" "$KEY" "$NEW" "fav" >> "$TMP/rr_records"
             n=$((n + 1)); info "  ★ $(basename "$NEW")"
         else
             rm -f -- "$TMPF"
             bad=$((bad + 1)); echo "$NEW (starred later)" >> "$TMP/errors"
         fi
     done < "$TMP/rerated"
+    with_lock add_records "$TMP/rr_records"
     echo
     ok "$n photo(s) now in ${FAV_FOLDER:-the event folder} with their star."
     ERRORS=$((ERRORS + bad))
@@ -1114,40 +1382,67 @@ save_session() {
     } > "$SESSIONF"
 }
 
-# Verify the copies of one pass and save them in the import history
-verify_pass() {   # verify_pass HEADING
-    local CHECK i=0 BAD=0 SRC DST T B M S L KEY J KIND FAV
+# Save the copies of one pass in the import history, and plan the background
+# work for them. With --verify, each copy is first compared with the card.
+#   good lines: session event job brand model serial lens type key path fav
+finish_pass() {   # finish_pass HEADING
+    local CHECK i=0 BAD=0 SRC DST T B M S L KEY J KIND FAV H F
     CHECK=$(wc -l < "$TMP/copied")
+    PASS_CHECK=0; PASS_BAD=0
     [ "$CHECK" -eq 0 ] && return 0
-    heading "$1"
-    echo "${GREEN}${BOLD}→ You can start working with the files now.${RESET}"
-    info "  Meanwhile I check that the copies are identical to the originals."
-    echo
+    if [ "$VERIFY_FULL" -eq 1 ]; then
+        heading "$1"
+        info "  Comparing every copy with the card (--verify) ..."
+        echo
+    fi
     : > "$TMP/good_pass"
-    while IFS=$'\t' read -r SRC DST T B M S L KEY J KIND FAV; do
-        i=$((i + 1))
-        progress "$i" "$CHECK" "Verifying"
-        if cmp -s "$SRC" "$DST"; then
-            [ "$FAV" = 1 ] && F="fav" || F="-"
-            [ "$KIND" = media ] && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "$SESSION" "${EVENTS[$J]}" "$J" "$B" "$M" "$S" "$L" "$T" "$KEY" "$DST" "$F" >> "$TMP/good_pass"
+    while IFS=$'\t' read -r SRC DST T B M S L KEY J KIND FAV H; do
+        if [ "$VERIFY_FULL" -eq 1 ]; then
+            i=$((i + 1)); progress "$i" "$CHECK" "Verifying"
+            if ! cmp -s "$SRC" "$DST"; then
+                BAD=$((BAD + 1)); echo "$DST" >> "$TMP/errors"; rm -f "$DST"; continue
+            fi
         else
-            BAD=$((BAD + 1))
-            echo "$DST" >> "$TMP/errors"
-            rm -f "$DST"
+            printf 'V\t%s\t%s\n' "$H" "$DST" >> "$TMP/bgjob"
         fi
+        [ "$KIND" = media ] || continue
+        [ "$FAV" = 1 ] && F="fav" || F="-"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$SESSION" "${EVENTS[$J]}" "$J" "$B" "$M" "$S" "$L" "$T" "$KEY" "$DST" "$F" >> "$TMP/good_pass"
+        printf 'C\t%s\n' "$DST" >> "$TMP/bgjob"
+        [ "$F" = fav ] && printf 'S\t%s\n' "$DST" >> "$TMP/bgjob"
     done < "$TMP/copied"
-    echo
-    echo
+    [ "$VERIFY_FULL" -eq 1 ] && { echo; echo; }
     # records.tsv columns:
     #   1 time  2 import-id  3 event  4 brand  5 model  6 serial  7 lens
     #   8 type  9 key  10 path  11 fav (favourite) or -
     mkdir -p "$STATE"
     awk -F'\t' -v OFS='\t' '{ print $1, $1 "-" $3, $2, $4, $5, $6, $7, $8, $9, $10, $11 }' \
-        "$TMP/good_pass" >> "$RECORDS"
+        "$TMP/good_pass" > "$TMP/records_pass"
+    with_lock add_records "$TMP/records_pass"
     cat "$TMP/good_pass" >> "$TMP/good"
     ERRORS=$((ERRORS + BAD))
-    PASS_CHECK=$CHECK; PASS_BAD=$BAD
+    PASS_CHECK=$(wc -l < "$TMP/good_pass"); PASS_BAD=$BAD
+}
+
+# Is there enough free space? One line if yes; stops if not.
+check_space() {
+    local need avail j
+    need=$( { for ((j=0; j<JOBS; j++)); do
+                  pass_files "$j" fav; pass_files "$j" rest
+              done | awk -F'|' '{ print $7; if ($9 != "-") print $9 }'
+              awk -F'|' '{ print $7 }' "$TMP/rerated"
+            } | sort -u | tr '\n' '\0' | xargs -0 -r stat -c %s 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+    avail=$(free_bytes "$IMPORT_ROOT")
+    [ -n "$avail" ] || return 0
+    if [ "$need" -gt "$avail" ]; then
+        echo
+        fail "${BOLD}Not enough space:${RESET} $(human "$need") needed, $(human "$avail") free in $IMPORT_ROOT"
+        info "  Nothing has been copied. Free some space and run $PROG again."
+        exit 1
+    fi
+    echo
+    ok "Enough space: $(human "$need") needed, $(human "$avail") free."
 }
 
 if [ "$JOBS" -gt 0 ] && [ "$CONTINUE" -eq 1 ]; then
@@ -1192,16 +1487,17 @@ if [ "$JOBS" -gt 0 ]; then
         echo
         info "Cancelled. Nothing has been copied."
     else
+        check_space
         SESSION=$(date +%s)
         ERRORS=0
-        : > "$TMP/errors"; : > "$TMP/good"
+        : > "$TMP/errors"; : > "$TMP/good"; : > "$TMP/bgjob"
 
         # Pass 1: the favourites (for "first" and "only")
         copy_pass fav
         if [ -s "$TMP/copied" ]; then
-            verify_pass "Verifying the favourites"
+            finish_pass "Verifying the favourites"
             if [ "$PASS_BAD" -eq 0 ]; then
-                ok "${BOLD}Favourites ready:${RESET} all $PASS_CHECK files are OK."
+                ok "${BOLD}★ Favourites ready:${RESET} $PASS_CHECK file(s)."
                 awk -F'\t' '{ d = $10; sub(/\/[^\/]*$/, "", d); print d }' "$TMP/good_pass" | sort -u \
                     | while IFS= read -r D; do info "    $D"; done
                 notify "Favourites ready: $PASS_CHECK files."
@@ -1215,9 +1511,7 @@ if [ "$JOBS" -gt 0 ]; then
 
         # Pass 2: the rest
         copy_pass rest
-        if [ -s "$TMP/copied" ]; then
-            verify_pass "Verifying the copies"
-        fi
+        [ -s "$TMP/copied" ] && finish_pass "Verifying the copies"
 
         # --- Log, one line per event ----------------------------------
         mkdir -p "$STATE"
@@ -1227,7 +1521,9 @@ if [ "$JOBS" -gt 0 ]; then
             NF=$(awk -F'\t' -v j="$j" '$3==j && $11=="fav"' "$TMP/good" | wc -l)
             RR=0; [ "$j" -eq 0 ] && RR="$RERATED_DONE"
             [ $((NP + NV + RR)) -eq 0 ] && continue
-            if [ "$ERRORS" -eq 0 ]; then RES="verified OK"; else RES="$ERRORS error(s)"; fi
+            if [ "$ERRORS" -gt 0 ]; then RES="$ERRORS error(s)"
+            elif [ "$VERIFY_FULL" -eq 1 ]; then RES="verified OK"
+            else RES="copied (checked in the background)"; fi
             FL=""; [ "$NF" -gt 0 ] && FL="  ★ $NF"
             [ "$RR" -gt 0 ] && FL="$FL  (★ $RR starred later)"
             printf '%s  %-20s %-11s %-10s  %s   %s%s\n' \
@@ -1237,14 +1533,35 @@ if [ "$JOBS" -gt 0 ]; then
 
         save_session
         ALL=$(( $(wc -l < "$TMP/good") + RERATED_DONE ))
-        if [ "$ERRORS" -eq 0 ]; then
-            ok "Verification done: all $ALL files are OK."
-            notify "Verification done: all $ALL files are OK."
-        else
-            fail "${BOLD}WARNING: $ERRORS copies did not match the original:${RESET}"
+        echo
+        if [ "$ERRORS" -gt 0 ]; then
+            fail "${BOLD}WARNING: $ERRORS file(s) were not copied correctly:${RESET}"
             sed 's/^/    /' "$TMP/errors"
             info "  The bad copies have been deleted. Run the import again to retry."
             notify "WARNING: $ERRORS files were not copied correctly. See the terminal."
+        elif [ "$VERIFY_FULL" -eq 1 ]; then
+            ok "Verification done: all $ALL files are OK."
+            notify "Verification done: all $ALL files are OK."
+        else
+            ok "${BOLD}$ALL file(s) copied.${RESET}"
+        fi
+
+        # --- Background: send JPGs, check, copyright, backup ----------
+        if [ -s "$TMP/bgjob" ]; then
+            mkdir -p "$STATE/jobs"
+            BGJOB="$STATE/jobs/$SESSION.job"
+            { printf 'E\t%s\n' "${EVENTS[0]}"; cat "$TMP/bgjob"; } > "$BGJOB"
+            BGARGS=(--background "$BGJOB"); [ "$NOTIFY" = off ] && BGARGS+=(--no-notify)
+            setsid "$(realpath "$0")" "${BGARGS[@]}" >> "$STATE/background.log" 2>&1 < /dev/null &
+            BGTXT=()
+            [ "$VERIFY_FULL" -eq 0 ] && BGTXT+=("checking the copies")
+            [ "$SEND_JPG" = yes ] && grep -q '^S' "$TMP/bgjob" && BGTXT+=("JPGs to send")
+            [ -n "$CREATOR" ] && BGTXT+=("copyright")
+            [ -n "$BACKUP_ROOT" ] && [ -d "$BACKUP_ROOT" ] && BGTXT+=("backup to the external disk")
+            if [ "${#BGTXT[@]}" -gt 0 ]; then
+                T=$(printf '%s, ' "${BGTXT[@]}"); T="${T%, }"
+                info "  In the background: $T. You get a notification."
+            fi
         fi
     fi
 fi
@@ -1264,7 +1581,11 @@ if [ "$REMAINING" -eq 0 ]; then
         [ "${NODATE:-0}" -gt 0 ] && fail "${BOLD}But $NODATE file(s) without a date were not imported.${RESET}"
         info "  Copy them some other way before you format the card."
     else
-        info "  The card can be formatted – do it in the camera or drone."
+        if [ -n "${BGJOB:-}" ] && [ "$VERIFY_FULL" -eq 0 ]; then
+            info "  Format it only after the notification that the check is done."
+        else
+            info "  The card can be formatted – do it in the camera or drone."
+        fi
         info "  Make sure your archive is backed up first."
     fi
 else

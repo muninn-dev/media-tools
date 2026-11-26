@@ -8,7 +8,7 @@
 # Copyright (c) 2026 Sturla Martin Kolding
 # License: MIT (see the LICENSE file)
 
-VERSION="1.2"
+VERSION="1.3"
 PROG="media-setup"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/media-tools"
 CONFIG="$CONFIG_DIR/config"
@@ -76,11 +76,17 @@ FAV_PROTECTED="yes"
 FAV_FOLDER="Picks"
 FAV_MODE="first"
 SESSION_HOURS="4"
+BACKUP_ROOT=""
+CREATOR=""
+COPYRIGHT="© {year} {creator}"
+SEND_JPG="yes"
+SEND_ROOT="~/Pictures/Send"
 
 KEYS="IMPORT_ROOT ARCHIVE_ROOT SPLIT_PHOTO_VIDEO PHOTO_DIR VIDEO_DIR EXPORT_DIR
       BRAND_FOLDERS OWN_MODELS OTHER_DIR FOLDER_LEVEL FILE_TYPES WORK_SPLIT WORK_DIR
       NOTIFY UTC_BRANDS EXPORT_INBOX EXPORT_ROOT CARD_ROOT
-      FAV_USE FAV_MIN_RATING FAV_PROTECTED FAV_FOLDER FAV_MODE SESSION_HOURS"
+      FAV_USE FAV_MIN_RATING FAV_PROTECTED FAV_FOLDER FAV_MODE SESSION_HOURS
+      BACKUP_ROOT CREATOR COPYRIGHT SEND_JPG SEND_ROOT"
 
 # Lines like KEY="value". The file is read, never run.
 if [ -f "$CONFIG" ]; then
@@ -279,6 +285,43 @@ while true; do
     fail "Answer a number of hours from 0 to 72."
 done
 
+heading "8. Backup, copyright and sending"
+info "  A folder on an external disk: after each import, new and changed files"
+info "  are copied there in the background when the disk is connected. Nothing"
+info "  is ever deleted there. Type - for no backup."
+while true; do
+    ask_optional BACKUP_ROOT "Backup folder on the external disk"
+    v="${BACKUP_ROOT%/}"; BACKUP_ROOT="$v"
+    [ -z "$v" ] && break
+    if [[ "$v" != /* && "$v" != "~/"* ]]; then fail "Give a full path, starting with / or ~/"; continue; fi
+    if [ "$(expand "$v")" = "$(expand "$IMPORT_ROOT")" ]; then fail "That is the import folder itself."; continue; fi
+    break
+done
+if [ -n "$BACKUP_ROOT" ]; then
+    if [ -d "$(expand "$BACKUP_ROOT")" ]; then
+        if [ ! -f "$(expand "$BACKUP_ROOT")/.media-tools-backup" ]; then
+            BK=yes; ask_yn BK "  Use this folder as the backup now?"
+            [ "$BK" = yes ] && echo "media-tools backup of $IMPORT_ROOT" > "$(expand "$BACKUP_ROOT")/.media-tools-backup" \
+                && info "  OK – marked as the backup folder."
+        fi
+    else
+        info "  Not connected now. Connect the disk and run media-import --backup once to confirm it."
+    fi
+fi
+echo
+info "  Your name for the copyright notice in every photo, with the right year."
+info "  Type - to leave it out."
+ask_optional CREATOR "Your name (creator)"
+if [ -n "$CREATOR" ]; then
+    info "  {year} = the year the photo was taken, {creator} = your name."
+    ask COPYRIGHT "  Copyright text"
+fi
+if [ "$FAV_USE" = yes ]; then
+    echo
+    ask_yn SEND_JPG "Make a JPG of each favourite, ready to send?"
+    [ "$SEND_JPG" = yes ] && ask_path SEND_ROOT "  Folder for them (one subfolder per event)"
+fi
+
 # --- Summary --------------------------------------------------------------
 IR="$IMPORT_ROOT"; AR="$ARCHIVE_ROOT"
 if [ "$SPLIT_PHOTO_VIDEO" = yes ]; then PR="$IR/$PHOTO_DIR"; VR="$IR/$VIDEO_DIR"; else PR="$IR"; VR="$IR"; fi
@@ -299,6 +342,10 @@ if [ "$FAV_USE" = yes ]; then
 else
     echo "  Favourites: not used"
 fi
+echo "  Backup:   ${BACKUP_ROOT:-none}"
+if [ -n "$CREATOR" ]; then Y=$(date +%Y); C="${COPYRIGHT//"{year}"/$Y}"; echo "  Copyright: ${C//"{creator}"/$CREATOR}"
+else echo "  Copyright: not written"; fi
+[ "$FAV_USE" = yes ] && [ "$SEND_JPG" = yes ] && echo "  Send JPGs: $SEND_ROOT/Event/"
 if [ "$SESSION_HOURS" -gt 0 ]; then echo "  Same event: when you import again within $SESSION_HOURS hour(s)"
 else echo "  Same event: off"; fi
 echo "  Archive for media-organize: $AR"
@@ -354,6 +401,15 @@ FAV_MODE="$FAV_MODE"
 
 # Import again within this many hours: the same event continues (0 = off)
 SESSION_HOURS="$SESSION_HOURS"
+
+# Backup: a folder on an external disk (empty = none)
+BACKUP_ROOT="$BACKUP_ROOT"
+# Copyright: CREATOR empty = not written. {year} = year the photo was taken
+CREATOR="$CREATOR"
+COPYRIGHT="$COPYRIGHT"
+# JPGs of the favourites, ready to send, in SEND_ROOT/Event/
+SEND_JPG="$SEND_JPG"
+SEND_ROOT="$SEND_ROOT"
 
 # Advanced (not asked by media-setup)
 # NOTIFY: off = no desktop notification
