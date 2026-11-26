@@ -177,7 +177,10 @@ Copies photos and videos from camera and drone SD cards to your archive.
 
 Usage:
   $PROG                Start the import
-  $PROG --card FOLDER  Use this card (or folder) instead of searching $CARD_ROOT
+  $PROG --card FOLDER  Use this card instead of searching $CARD_ROOT.
+                       Works with any folder, e.g. photos copied from a
+                       phone: they are copied and verified, the folder is
+                       left as it was.
   $PROG --no-notify    Start the import without a desktop notification
   $PROG --setup        Change the settings (runs media-setup)
   $PROG --sort-exports Sort edited photos from the export inbox

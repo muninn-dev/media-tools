@@ -21,9 +21,12 @@
 #   media-organize FOLDER "Event" --by-month  one folder per month: "MM Event"
 #   media-organize --year YEARFOLDER [--do]   every subfolder of a year at once
 #
-# Files are only MOVED (renamed) on the same disk. Nothing is copied or
-# overwritten. Deleting (identical copies, JPG twins) only happens after a
-# separate question, and is logged like every move.
+# FOLDER can be any folder, also outside the archive (e.g. ~/Downloads/phone).
+# Files are MOVED into the archive, never overwritten. On the same disk that
+# is a rename; from another disk it is a copy + delete that is NOT verified
+# (use media-import --card FOLDER for that). Deleting (identical copies,
+# JPG twins) only happens after a separate question, and is logged like
+# every move.
 
 VERSION="1.0"
 PROG="media-organize"
@@ -140,7 +143,9 @@ Usage:
   $PROG --setup                   change the settings (runs media-setup)
   $PROG --version
 
-  FOLDER      an old folder, e.g. "Old/2013/Hiking 07.08"
+  FOLDER      any folder with photos, inside the archive or not, e.g.
+              "Old/2013/Hiking 07.08" or ~/Downloads/phone
+              The files are moved from FOLDER into the archive.
 HELP
     if [ "$FOLDER_LEVEL" = year ]; then cat <<HELP
   Event       the new folder name, e.g. "Hiking". The year comes from the photos.
@@ -170,6 +175,12 @@ Where files go (your settings, archive: $DISK):
   brands           $own
   file types       $FILE_TYPES
   .xmp files follow their RAW file and get the same new name.
+
+Moving from another disk:
+  If FOLDER is on another disk than the archive, a move is a copy followed
+  by deleting the original, and the copy is not verified. For files from
+  outside the archive, media-import --card FOLDER is safer: it copies,
+  verifies every copy and keeps the originals.
 
 Stays where it is (listed, never moved):
   files without a date, JPGs that have a RAW twin (same name, same

@@ -83,7 +83,7 @@ A few advanced settings are only in the file:
 
 ```bash
 media-import                   # find the SD card and start
-media-import --card /path/to/card
+media-import --card FOLDER     # a card mounted elsewhere, or any folder
 media-import --sort-exports    # sort edited photos next to their originals
 media-import --stats           # statistics per camera and lens
 media-import --help
@@ -104,6 +104,9 @@ Notes:
 - DJI subtitle files (`.SRT`) are copied along with their video.
 - Files that are already imported are skipped, even if you have moved them
   since. The import history is kept in `~/.local/state/media-tools/`.
+- `--card` works with any folder, not only SD cards, for example photos
+  copied from a phone. The files are copied and verified; the folder is
+  left as it was.
 
 ## media-organize
 
@@ -117,13 +120,17 @@ Notes:
 > `media-organize` with and without `--do` until you are happy with the
 > result.
 
+`FOLDER` can be any folder: inside the archive, or somewhere else such as
+`~/Downloads/phone`. A relative path is relative to the folder you are in.
+The files are moved from `FOLDER` into the archive.
+
 ```bash
 # one old folder into one event (month level)
 media-organize "Old/2013/Hiking 07.08" "08 Hiking"         # show the plan
 media-organize "Old/2013/Hiking 07.08" "08 Hiking" --do    # move
 
 # a big mixed folder, split into one folder per month: "05 Unsorted", ...
-media-organize "Old/Phone" "Unsorted" --by-month
+media-organize ~/Downloads/phone "Phone" --by-month
 
 # a whole year folder: each subfolder becomes one event, named after the
 # old folder name without dates ("24.06 Wedding" -> "06 Wedding")
@@ -141,8 +148,12 @@ With event folders by year, leave out the month: `"Hiking"` instead of
 
 How it works:
 
-- Files are only **moved** (renamed) within the archive. Nothing is copied
-  or overwritten.
+- Files are **moved**, never overwritten. On the same disk a move is just a
+  rename. From another disk (for example `~/Downloads` to an external disk)
+  a move is a copy followed by deleting the original, and that copy is
+  **not** compared with the original. For files from outside the archive,
+  `media-import --card FOLDER` is the safer choice: it copies, verifies every
+  copy and keeps the originals.
 - The date comes from the file (EXIF/QuickTime), or else from the file name
   (`IMG_20140712_183455.jpg` and similar). Files without a date stay where
   they are.
@@ -151,6 +162,33 @@ How it works:
   `--do` it then asks (default No) whether to delete identical copies and
   JPG twins.
 - Every move and delete is logged in `~/.local/state/media-tools/media-organize.log`.
+
+## Photos from a phone or a download folder
+
+Both scripts can handle a folder of photos copied from a phone, for example
+`~/Downloads/phone`:
+
+- **`media-import --card ~/Downloads/phone`** (recommended): copies and
+  verifies, keeps the originals, and lets you pick the dates that belong to
+  each event. Photos and videos are handled in one go.
+- **`media-organize ~/Downloads/phone "Phone" --by-month`**: moves the files
+  into one folder per month. Run it once without `--do` first. Videos need a
+  separate run with `--video`, screenshots with `--png`.
+
+Note that `media-import` copies to `IMPORT_ROOT` and `media-organize` moves to
+`ARCHIVE_ROOT`. If those are different in your settings, the files end up in
+different places depending on which script you use.
+
+iPhone notes:
+
+- HEIC photos are handled when JPG/HEIC is chosen in `media-setup`.
+- The brand folder is `Apple/`. If you have listed your own camera models
+  (`OWN_MODELS`) and the iPhone is not among them, the photos go to the
+  folder for other cameras (`Misc/`) instead.
+- `.AAE` files (iPhone edit information) are not photos; they are left where
+  they are.
+- Do not use `--file-date` on downloaded files: the file time is usually
+  when the file was downloaded, not when the photo was taken.
 
 ## License
 
