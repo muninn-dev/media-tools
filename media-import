@@ -833,7 +833,9 @@ if [ "$JOBS" -gt 0 ]; then
                 if [ -e "$DST" ]; then
                     SKIPPED=$((SKIPPED + 1))
                 else
-                    cp --preserve=timestamps "$P" "$DST" && {
+                    # chmod: a photo protected in the camera is read-only on the card,
+                    # and cp would make the copy read-only too
+                    cp --preserve=timestamps "$P" "$DST" && chmod u+w "$DST" && {
                         DONE=$((DONE + 1))
                         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                             "$P" "$DST" "$T" "$B" "$M" "$S" "$L" "$KEY" "$j" "media" >> "$TMP/copied"
@@ -841,7 +843,7 @@ if [ "$JOBS" -gt 0 ]; then
                     # The subtitle file (.SRT) follows its video
                     if [ "$SRT" != "-" ]; then
                         SDST="${DST%.*}.${SRT##*.}"
-                        if [ ! -e "$SDST" ] && cp --preserve=timestamps "$SRT" "$SDST"; then
+                        if [ ! -e "$SDST" ] && cp --preserve=timestamps "$SRT" "$SDST" && chmod u+w "$SDST"; then
                             printf '%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t%s\n' \
                                 "$SRT" "$SDST" "$j" "srt" >> "$TMP/copied"
                         fi
