@@ -234,7 +234,7 @@ ask_yn WORK_SPLIT "Ask private or work?"
 heading "6. Favourites from the camera"
 info "  Photos you give stars in the camera, or protect (lock), can be favourites."
 info "  They go to their own folder inside the event, and can be copied first –"
-info "  handy when the best photos are needed quickly, e.g. after a match."
+info "  handy when the best photos are needed quickly, e.g. during an event."
 ask_yn FAV_USE "Use favourites from the camera?"
 if [ "$FAV_USE" = yes ]; then
     while true; do
@@ -270,7 +270,7 @@ if [ "$FAV_USE" = yes ]; then
 fi
 
 heading "7. Several imports from one event"
-info "  At a match, a wedding or a festival you may import several times."
+info "  At a sports event, a wedding or a festival you may import several times."
 info "  If you import again within this time, the same event continues: only the"
 info "  new files are copied, to the same folder, after one Enter."
 while true; do

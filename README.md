@@ -120,16 +120,16 @@ Notes:
 ### Favourites (rated or protected in the camera)
 
 Give the best photos stars in the camera, or protect (lock) them – for
-example during a break in a match. `media-import` sees them as favourites:
+example during a break at an event. `media-import` sees them as favourites:
 
 ```
    3)  2025-08-21   412  photos       3 videos  ★  23
 ...
-✔ «Match» added (412 photos, 3 videos; ★ 23 favourite(s) first).
+✔ «Event» added (412 photos, 3 videos; ★ 23 favourite(s) first).
 ```
 
 - Favourites go to a subfolder inside the event, by default
-  `Photo/Canon/2025/08 Match/Picks/`. The rest goes to the event folder.
+  `Photo/Canon/2025/08 Event/Picks/`. The rest goes to the event folder.
   Each photo is stored once; the stars also stay in the file, so Lightroom,
   darktable and digiKam show them.
 - What happens is chosen in `media-setup`, so a normal run needs no extra
@@ -150,17 +150,17 @@ example during a break in a match. `media-import` sees them as favourites:
 
 ### Several imports from one event
 
-At a football match, a wedding or a festival you may import 1–10 times. If
+At a sports event, a wedding or a festival you may import 1–10 times. If
 you import again within 4 hours of the last import (`SESSION_HOURS`), the
 event simply continues:
 
 ```
-── Continuing «Match» ──────────────────────────
+── Continuing «Event» ──────────────────────────
   Last import 13 min ago. For a new event: media-import --new
   New on the card:  312 photos, 2 videos, ★ 14
   Starred since the last import: ★ 3  (moved to Picks with the star)
 
-Copy to «Match»? [Y/n]
+Copy to «Event»? [Y/n]
 ```
 
 - One Enter: only the files that are new on the card are copied, to the
