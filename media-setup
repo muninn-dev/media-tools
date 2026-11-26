@@ -1,0 +1,295 @@
+#!/bin/bash
+# media-setup: asks how your photo and video archive is organised, and saves
+# the answers for media-import and media-organize.
+#
+# Run it again at any time to change the settings. The current values are
+# shown as defaults, so you can just press Enter to keep them.
+#
+# Copyright (c) 2026 Sturla Martin Kolding
+# License: MIT (see the LICENSE file)
+
+VERSION="1.0"
+PROG="media-setup"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/media-tools"
+CONFIG="$CONFIG_DIR/config"
+
+if [ -t 1 ]; then
+    BOLD=$'\e[1m'; DIM=$'\e[2m'; RESET=$'\e[0m'
+    GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RED=$'\e[31m'; CYAN=$'\e[36m'
+else
+    BOLD=""; DIM=""; RESET=""; GREEN=""; YELLOW=""; RED=""; CYAN=""
+fi
+ok()   { echo "${GREEN}✔${RESET} $1"; }
+fail() { echo "${RED}✘${RESET} $1"; }
+info() { echo "${DIM}$1${RESET}"; }
+heading() { echo; echo "${CYAN}${BOLD}── $1 ${RESET}"; echo; }
+
+usage() {
+    cat <<HELP
+$PROG $VERSION – set up media-import and media-organize
+
+Usage:
+  $PROG            ask the questions and save the answers
+  $PROG --show     show the current settings
+  $PROG --help     show this help
+  $PROG --version  show the version number
+
+The settings are saved in:
+  $CONFIG
+You can also edit that file by hand (e.g. pico "$CONFIG").
+HELP
+}
+
+case "${1:-}" in
+    -h|--help)    usage; exit 0 ;;
+    -v|--version) echo "$PROG $VERSION"; exit 0 ;;
+    --show)
+        if [ -f "$CONFIG" ]; then cat "$CONFIG"
+        else echo "No settings saved yet. Run $PROG to create them."; fi
+        exit 0 ;;
+    "") ;;
+    *) fail "Unknown option: $1"; echo; usage; exit 1 ;;
+esac
+
+# --- Defaults, then the saved values (kept as written, e.g. "~/Media") ------
+IMPORT_ROOT="~/Media"
+ARCHIVE_ROOT=""
+SPLIT_PHOTO_VIDEO="yes"
+PHOTO_DIR="Photo"
+VIDEO_DIR="Video"
+EXPORT_DIR="Export"
+BRAND_FOLDERS="yes"
+OWN_MODELS=""
+OTHER_DIR="Misc"
+FOLDER_LEVEL="month"
+FILE_TYPES="raw jpg video"
+WORK_SPLIT="no"
+WORK_DIR="Work"
+NOTIFY="on"
+UTC_BRANDS=""
+EXPORT_INBOX="~/Pictures/Inbox"
+EXPORT_ROOT="~/Pictures"
+CARD_ROOT="/media/$USER"
+
+KEYS="IMPORT_ROOT ARCHIVE_ROOT SPLIT_PHOTO_VIDEO PHOTO_DIR VIDEO_DIR EXPORT_DIR
+      BRAND_FOLDERS OWN_MODELS OTHER_DIR FOLDER_LEVEL FILE_TYPES WORK_SPLIT WORK_DIR
+      NOTIFY UTC_BRANDS EXPORT_INBOX EXPORT_ROOT CARD_ROOT"
+
+# Lines like KEY="value". The file is read, never run.
+if [ -f "$CONFIG" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*([A-Z_]+)=\"([^\"]*)\"[[:space:]]*$ ]] || continue
+        case " $(echo $KEYS) " in *" ${BASH_REMATCH[1]} "*)
+            printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}" ;;
+        esac
+    done < "$CONFIG"
+fi
+[ -z "$ARCHIVE_ROOT" ] && ARCHIVE_ROOT="$IMPORT_ROOT"
+SAME_ROOT=0; [ "$ARCHIVE_ROOT" = "$IMPORT_ROOT" ] && SAME_ROOT=1
+
+# --- Questions --------------------------------------------------------------
+expand() { case "$1" in "~") echo "$HOME" ;; "~/"*) echo "$HOME/${1:2}" ;; *) echo "$1" ;; esac; }
+
+ask() {        # ask VAR "Question"  (Enter keeps the current value)
+    local var="$1" q="$2" cur="${!1}" a
+    while true; do
+        read -rp "${BOLD}$q${RESET} [${cur}]: " a || exit 1
+        [ -z "$a" ] && a="$cur"
+        if [[ "$a" == *\"* ]]; then fail "Please do not use the \" character."; continue; fi
+        printf -v "$var" '%s' "$a"; return
+    done
+}
+ask_optional() {   # like ask, but "-" clears the value
+    local var="$1" q="$2" cur="${!1}" a
+    while true; do
+        read -rp "${BOLD}$q${RESET} [${cur:-none}]: " a || exit 1
+        [ -z "$a" ] && a="$cur"
+        [ "$a" = "-" ] && a=""
+        if [[ "$a" == *\"* ]]; then fail "Please do not use the \" character."; continue; fi
+        printf -v "$var" '%s' "$a"; return
+    done
+}
+ask_folder() {     # a folder name inside the archive: not empty, no leading /
+    local var="$1"
+    while true; do
+        ask "$var" "$2"
+        local v="${!var}"; v="${v%/}"
+        if [ -z "$v" ] || [[ "$v" == /* ]] || [[ "$v" == *..* ]]; then
+            fail "Give a folder name inside the archive, e.g. Photo."; continue
+        fi
+        printf -v "$var" '%s' "$v"; return
+    done
+}
+ask_path() {       # a full path: starts with / or ~
+    local var="$1"
+    while true; do
+        ask "$var" "$2"
+        local v="${!var}"
+        [ "$v" != "/" ] && v="${v%/}"
+        if [[ "$v" != /* && "$v" != "~" && "$v" != "~/"* ]]; then
+            fail "Give a full path, starting with / or ~/"; continue
+        fi
+        printf -v "$var" '%s' "$v"
+        [ -d "$(expand "$v")" ] || info "  (This folder does not exist yet. It is created when needed, or connect the disk it is on.)"
+        return
+    done
+}
+ask_yn() {         # ask_yn VAR "Question"   VAR is yes/no
+    local var="$1" q="$2" cur="${!1}" a hint
+    if [ "$cur" = yes ]; then hint="Y/n"; else hint="y/N"; fi
+    while true; do
+        read -rp "${BOLD}$q${RESET} [$hint] " a || exit 1
+        case "$a" in
+            "")    printf -v "$var" '%s' "$cur"; return ;;
+            y|Y|yes) printf -v "$var" yes; return ;;
+            n|N|no)  printf -v "$var" no; return ;;
+            *) fail "Answer y or n." ;;
+        esac
+    done
+}
+has_type() { [[ " $FILE_TYPES " == *" $1 "* ]]; }
+
+[ -t 0 ] || info "(Reading answers from standard input.)"
+echo
+echo "${BOLD}⚙  $PROG $VERSION${RESET}"
+echo
+echo "A few questions about how your photos and videos should be organised."
+if [ -f "$CONFIG" ]; then
+    info "Your current settings are shown in [brackets]. Press Enter to keep them."
+else
+    info "Suggestions are shown in [brackets]. Press Enter to accept them."
+fi
+
+heading "1. Where the files go"
+ask_path IMPORT_ROOT  "Where should media-import copy photos and videos to?"
+[ "$SAME_ROOT" -eq 1 ] && ARCHIVE_ROOT="$IMPORT_ROOT"
+info "  media-organize tidies up an existing archive, e.g. on an external disk."
+ask_path ARCHIVE_ROOT "Where is the archive media-organize should tidy up?"
+
+heading "2. Folder structure"
+ask_yn SPLIT_PHOTO_VIDEO "Keep photos and videos in separate folders?"
+if [ "$SPLIT_PHOTO_VIDEO" = yes ]; then
+    ask_folder PHOTO_DIR "  Name of the photo folder"
+    ask_folder VIDEO_DIR "  Name of the video folder"
+fi
+info "  media-organize puts edited exports (Lightroom, Photoshop) in their own folder."
+ask_folder EXPORT_DIR "Name of the export folder"
+echo
+ask_yn BRAND_FOLDERS "A folder per camera brand (Canon/, DJI/, ...)?"
+if [ "$BRAND_FOLDERS" = yes ]; then
+    info "  Optional: list your own camera models, separated by |. They get a brand"
+    info "  folder; every other camera goes to one shared folder. Leave it empty to"
+    info "  give every brand its own folder. Find a model name with: exiftool -Model FILE"
+    info "  Type - to clear the list."
+    ask_optional OWN_MODELS "Your own camera models"
+    [ -n "$OWN_MODELS" ] && ask_folder OTHER_DIR "  Folder for other cameras"
+fi
+
+heading "3. By month or by year"
+echo "  1) by month:  2025/08 Holiday/"
+echo "  2) by year:   2025/Holiday/"
+while true; do
+    if [ "$FOLDER_LEVEL" = year ]; then D=2; else D=1; fi
+    read -rp "${BOLD}Event folders by month or by year?${RESET} [$D] " A || exit 1
+    case "${A:-$D}" in 1) FOLDER_LEVEL=month; break ;; 2) FOLDER_LEVEL=year; break ;;
+        *) fail "Answer 1 or 2." ;; esac
+done
+
+heading "4. File types"
+for T in raw jpg png video; do
+    if has_type "$T"; then V=yes; else V=no; fi
+    case "$T" in
+        raw)   Q="RAW photos (CR2, CR3, NEF, ARW, DNG ...)?" ;;
+        jpg)   Q="JPG and HEIC photos?" ;;
+        png)   Q="PNG images (screenshots)?" ;;
+        video) Q="Videos (MP4, MOV ...)?" ;;
+    esac
+    ask_yn V "$Q"
+    printf -v "TYPE_$T" '%s' "$V"
+done
+FILE_TYPES=""
+for T in raw jpg png video; do V="TYPE_$T"; [ "${!V}" = yes ] && FILE_TYPES+="$T "; done
+FILE_TYPES="${FILE_TYPES% }"
+if [ -z "$FILE_TYPES" ]; then
+    fail "No file types chosen – using RAW, JPG and video."
+    FILE_TYPES="raw jpg video"
+fi
+if has_type raw && has_type jpg; then
+    info "  When a photo exists both as RAW and JPG, only the RAW file is imported."
+fi
+
+heading "5. Private and work"
+info "  media-import can ask \"Private or work?\" for each event. Work goes to its"
+info "  own folder, photos and videos together, without brand folders."
+ask_yn WORK_SPLIT "Ask private or work?"
+[ "$WORK_SPLIT" = yes ] && ask_folder WORK_DIR "  Name of the work folder"
+
+# --- Summary --------------------------------------------------------------
+IR="$IMPORT_ROOT"; AR="$ARCHIVE_ROOT"
+if [ "$SPLIT_PHOTO_VIDEO" = yes ]; then PR="$IR/$PHOTO_DIR"; VR="$IR/$VIDEO_DIR"; else PR="$IR"; VR="$IR"; fi
+B=""; [ "$BRAND_FOLDERS" = yes ] && B="Canon/"
+if [ "$FOLDER_LEVEL" = month ]; then EV="08 Holiday"; else EV="Holiday"; fi
+
+heading "Summary"
+echo "  Photos:   $PR/${B}2025/$EV/20250820-143000-1234-Holiday.CR3"
+echo "  Videos:   $VR/${B/Canon/DJI}2025/$EV/20250820-151200-0042-Holiday.MP4"
+[ "$WORK_SPLIT" = yes ] && echo "  Work:     $IR/$WORK_DIR/2025/$EV/..."
+[ -n "$OWN_MODELS" ] && echo "  Own cameras: ${OWN_MODELS//|/, }   (others go to $OTHER_DIR/)"
+echo "  Types:    $FILE_TYPES"
+echo "  Archive for media-organize: $AR"
+echo
+read -rp "${BOLD}Save these settings?${RESET} [Y/n] " A || exit 1
+case "$A" in n|N) echo; info "Not saved. Nothing was changed."; exit 1 ;; esac
+
+mkdir -p "$CONFIG_DIR" || { fail "Could not create $CONFIG_DIR"; exit 1; }
+TMPF="$CONFIG.tmp.$$"
+cat > "$TMPF" <<CONF
+# media-tools settings – written by $PROG $VERSION on $(date '+%Y-%m-%d %H:%M')
+# Run media-setup again to change them, or edit this file by hand.
+# Format: KEY="value", one per line, comments on their own lines.
+# ~/ means your home folder.
+
+# Where media-import copies to, and the archive media-organize tidies up
+IMPORT_ROOT="$IMPORT_ROOT"
+ARCHIVE_ROOT="$ARCHIVE_ROOT"
+
+# Folder structure
+# SPLIT_PHOTO_VIDEO: yes = separate photo and video folders
+# EXPORT_DIR: edited exports (media-organize)
+# BRAND_FOLDERS: yes = Canon/, DJI/ ...
+# OWN_MODELS: model1|model2 get brand folders, others go to OTHER_DIR
+#             (empty = every brand gets its own folder)
+# FOLDER_LEVEL: month = 2025/08 Event, year = 2025/Event
+SPLIT_PHOTO_VIDEO="$SPLIT_PHOTO_VIDEO"
+PHOTO_DIR="$PHOTO_DIR"
+VIDEO_DIR="$VIDEO_DIR"
+EXPORT_DIR="$EXPORT_DIR"
+BRAND_FOLDERS="$BRAND_FOLDERS"
+OWN_MODELS="$OWN_MODELS"
+OTHER_DIR="$OTHER_DIR"
+FOLDER_LEVEL="$FOLDER_LEVEL"
+
+# File types: any of raw jpg png video
+FILE_TYPES="$FILE_TYPES"
+
+# Private or work (media-import)
+WORK_SPLIT="$WORK_SPLIT"
+WORK_DIR="$WORK_DIR"
+
+# Advanced (not asked by media-setup)
+# NOTIFY: off = no desktop notification
+# UTC_BRANDS: brands whose clock is UTC, e.g. "DJI"
+# EXPORT_INBOX / EXPORT_ROOT: media-import --sort-exports reads from / sorts into
+# CARD_ROOT: where SD cards are mounted
+NOTIFY="$NOTIFY"
+UTC_BRANDS="$UTC_BRANDS"
+EXPORT_INBOX="$EXPORT_INBOX"
+EXPORT_ROOT="$EXPORT_ROOT"
+CARD_ROOT="$CARD_ROOT"
+CONF
+mv "$TMPF" "$CONFIG" || { fail "Could not save $CONFIG"; rm -f "$TMPF"; exit 1; }
+echo
+ok "Saved: $CONFIG"
+info "  Run $PROG again at any time to change the settings."
+echo
+exit 0

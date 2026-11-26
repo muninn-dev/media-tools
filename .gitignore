@@ -1,0 +1,27 @@
+# Plan files, logs and test folders
+media-organize-plan.txt
+*.log
+test/
+tmp/
+
+# Never commit photos or videos by accident
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[hH][eE][iI][cC]
+*.[pP][nN][gG]
+*.[cC][rR][23]
+*.[nN][eE][fF]
+*.[aA][rR][wW]
+*.[dD][nN][gG]
+*.[rR][aA][fF]
+*.[oO][rR][fF]
+*.[rR][wW]2
+*.[mM][oO][vV]
+*.[mM][pP]4
+*.[sS][rR][tT]
+*.[xX][mM][pP]
+
+# Editor backups
+*~
+*.swp
+.DS_Store

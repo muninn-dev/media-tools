@@ -1,0 +1,949 @@
+#!/bin/bash
+# media-import: copies photos and videos from camera and drone SD cards
+# into an archive sorted by brand, year and event, for example
+#   Photo/Canon/2025/08 Holiday/20250820-143000-1234-Holiday.CR3
+#   Video/DJI/2025/08 Holiday/20250820-151200-0042-Holiday.MP4
+# The folder layout is chosen with media-setup (asked on the first run).
+#
+# Copyright (c) 2026 Sturla Martin Kolding
+# License: MIT (see --copyright or the end of this comment)
+#
+# Changelog:
+#   1.0  First public version. Settings are asked on the first run and
+#        saved in ~/.config/media-tools/config (change them with --setup).
+#        - Photos and videos from cameras and drones (Canon, DJI, ...)
+#        - RAW if available, otherwise JPG
+#        - Folders per brand, by month or by year, photo/video split
+#        - DJI subtitle files (.SRT) follow their video
+#        - Every copy is verified against the original
+#        - Import log and statistics per camera and lens
+#          (--stats, --reset-stats)
+#        - Remembers imported files even after they are moved
+#        - --sort-exports: sorts edited photos next to their originals
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+VERSION="1.0"
+AUTHOR="Sturla Martin Kolding"
+PROG="media-import"
+
+# --- Settings ------------------------------------------------------------
+# Defaults. media-setup writes your own values to $CONFIG.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/media-tools/config"
+IMPORT_ROOT="$HOME/Media"
+SPLIT_PHOTO_VIDEO="yes"
+PHOTO_DIR="Photo"
+VIDEO_DIR="Video"
+BRAND_FOLDERS="yes"
+OWN_MODELS=""
+OTHER_DIR="Misc"
+FOLDER_LEVEL="month"
+FILE_TYPES="raw jpg video"
+WORK_SPLIT="no"
+WORK_DIR="Work"
+NOTIFY="on"
+UTC_BRANDS=""
+EXPORT_INBOX="$HOME/Pictures/Inbox"
+EXPORT_ROOT="$HOME/Pictures"
+CARD_ROOT="/media/$USER"
+
+# Read KEY="value" lines from the settings file (the file is read, never run)
+load_config() {
+    local line key val
+    [ -f "$CONFIG" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*([A-Z_]+)=\"([^\"]*)\"[[:space:]]*$ ]] || continue
+        key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+        case "$key" in
+            IMPORT_ROOT|SPLIT_PHOTO_VIDEO|PHOTO_DIR|VIDEO_DIR|BRAND_FOLDERS|OWN_MODELS|\
+            OTHER_DIR|FOLDER_LEVEL|FILE_TYPES|WORK_SPLIT|WORK_DIR|NOTIFY|UTC_BRANDS|\
+            EXPORT_INBOX|EXPORT_ROOT|CARD_ROOT) ;;
+            *) continue ;;
+        esac
+        case "$val" in "~") val="$HOME" ;; "~/"*) val="$HOME/${val:2}" ;; esac
+        printf -v "$key" '%s' "$val"
+    done < "$CONFIG"
+    return 0
+}
+
+find_setup() {   # media-setup next to this script, or in PATH
+    local here; here="$(dirname "$(realpath "$0")")"
+    if [ -x "$here/media-setup" ]; then echo "$here/media-setup"
+    else command -v media-setup; fi
+}
+run_setup() {
+    local s; s="$(find_setup)"
+    if [ -z "$s" ]; then
+        echo "media-setup was not found. Put it in the same folder as $PROG."; exit 1
+    fi
+    "$s"
+}
+
+derive_settings() {
+    if [ "$SPLIT_PHOTO_VIDEO" = yes ]; then
+        PHOTO_ROOT="$IMPORT_ROOT/$PHOTO_DIR"; VIDEO_ROOT="$IMPORT_ROOT/$VIDEO_DIR"
+    else
+        PHOTO_ROOT="$IMPORT_ROOT"; VIDEO_ROOT="$IMPORT_ROOT"
+    fi
+    WORK_ROOT="$IMPORT_ROOT/$WORK_DIR"
+    PHOTO_EXT=""; VIDEO_EXT=""
+    [[ " $FILE_TYPES " == *" raw "* ]]   && PHOTO_EXT+="$RAW_EXT "
+    [[ " $FILE_TYPES " == *" jpg "* ]]   && PHOTO_EXT+="$JPG_EXT "
+    [[ " $FILE_TYPES " == *" png "* ]]   && PHOTO_EXT+="PNG "
+    [[ " $FILE_TYPES " == *" video "* ]] && VIDEO_EXT="$ALL_VIDEO_EXT"
+    if [ "$FOLDER_LEVEL" = year ]; then LAYOUT="YEAR/Event"; else LAYOUT="YEAR/MM Event"; fi
+    BRANDP=""; [ "$BRAND_FOLDERS" = yes ] && BRANDP="BRAND/"
+}
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/media-tools/$PROG"
+RECORDS="$STATE/records.tsv"      # one line per imported file (never reset)
+LOGFILE="$STATE/import.log"       # human-readable log
+RESETFILE="$STATE/stats-reset"    # time of last statistics reset
+
+RAW_EXT="CR2 CR3 NEF NRW ARW DNG RAF ORF RW2 PEF SRW"
+JPG_EXT="JPG JPEG HEIC"
+ALL_VIDEO_EXT="MP4 MOV M4V MTS M2TS AVI 3GP"
+ALL_KNOWN_EXT="$RAW_EXT $JPG_EXT PNG $ALL_VIDEO_EXT"
+
+HAVE_CONFIG=0
+load_config && HAVE_CONFIG=1
+derive_settings
+
+# --- Colours (only when running in a terminal) ---------------------------
+if [ -t 1 ]; then
+    BOLD=$'\e[1m'; DIM=$'\e[2m'; RESET=$'\e[0m'
+    GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RED=$'\e[31m'; CYAN=$'\e[36m'
+else
+    BOLD=""; DIM=""; RESET=""; GREEN=""; YELLOW=""; RED=""; CYAN=""
+fi
+
+heading() {  # ── Text ─────────────
+    echo
+    echo "${CYAN}${BOLD}── $1 ${RESET}${CYAN}$(printf '─%.0s' $(seq 1 $((44 - ${#1}))))${RESET}"
+    echo
+}
+ok()   { echo "${GREEN}✔${RESET} $1"; }
+fail() { echo "${RED}✘${RESET} $1"; }
+info() { echo "${DIM}$1${RESET}"; }
+
+yes_answer() { case "$1" in y|Y) return 0 ;; *) return 1 ;; esac; }
+
+nice_date() { echo "${1:0:4}-${1:4:2}-${1:6:2}"; }   # 20250820 -> 2025-08-20
+
+plural() {  # plural N word -> "1 photo" / "3 photos"
+    if [ "$1" -eq 1 ]; then echo "$1 $2"; else echo "$1 ${2}s"; fi
+}
+
+progress() {  # progress NOW TOTAL TEXT
+    local now=$1 total=$2 text=$3 width=30
+    [ "$total" -lt 1 ] && total=1
+    local pct=$(( now * 100 / total ))
+    local filled=$(( now * width / total ))
+    local full="" empty="" k
+    for ((k=0; k<filled; k++)); do full+="█"; done
+    for ((k=filled; k<width; k++)); do empty+="░"; done
+    printf '\r  %-10s %s%s%s%s%s %3d%%  %s(%d/%d)%s' "$text" \
+        "$CYAN" "$full" "$DIM" "$empty" "$RESET" "$pct" "$DIM" "$now" "$total" "$RESET"
+}
+
+notify() {
+    [ "$NOTIFY" = "off" ] && return 0
+    command -v notify-send >/dev/null && notify-send "$PROG" "$1"
+}
+
+# --- Help, copyright, changelog ------------------------------------------
+show_help() {
+    cat <<HELP
+$PROG $VERSION
+Copies photos and videos from camera and drone SD cards to your archive.
+
+Usage:
+  $PROG                Start the import
+  $PROG --card FOLDER  Use this card (or folder) instead of searching $CARD_ROOT
+  $PROG --no-notify    Start the import without a desktop notification
+  $PROG --setup        Change the settings (runs media-setup)
+  $PROG --sort-exports Sort edited photos from the export inbox
+                       into the same folders as their originals
+  $PROG --stats        Show statistics
+  $PROG --reset-stats  Reset the statistics (the import history is kept)
+  $PROG --changelog    Show what has changed between versions
+  $PROG --help         Show this help                    (also -h)
+  $PROG --version      Show the version number           (also -v)
+  $PROG --copyright    Show copyright and license
+
+How it works:
+  1. Insert the SD card and open it in your file manager, so it is mounted.
+  2. Pick the dates that belong to the same event, e.g. 1-3 or 1 2 4,
+     and type the event name. Repeat for more events.
+  3. Confirm, and everything is copied. The originals stay on the card.
+  4. The copies are verified against the originals while you can
+     already start working.
+  5. Finally you are told whether the card is safe to format.
+
+Files end up here (your settings):
+  Photos: $PHOTO_ROOT/$BRANDP$LAYOUT/YYYYMMDD-HHMMSS-NNNN-Event.EXT
+  Videos: $VIDEO_ROOT/$BRANDP$LAYOUT/YYYYMMDD-HHMMSS-NNNN-Event.EXT
+HELP
+    [ "$WORK_SPLIT" = yes ] && echo "  Work:   $WORK_ROOT/$LAYOUT/..."
+    cat <<HELP
+  File types: $FILE_TYPES
+
+  - Photos: RAW if the camera saved one, otherwise JPG.
+  - The brand (Canon, DJI ...) is read from the file.
+  - The month is taken from the first selected date, so a trip spanning
+    two months ends up in one folder.
+  - DJI subtitle files (.SRT) are copied along with their video.
+  - Files already imported are skipped, even if you have moved them
+    away since.
+
+Requirements:
+  exiftool      reads the date and camera stored in the files (required)
+                Debian/Ubuntu: sudo apt install libimage-exiftool-perl
+  notify-send   desktop notification when verification is done (optional)
+                Debian/Ubuntu: sudo apt install libnotify-bin
+  udisksctl     ejects the SD card (optional, part of udisks2)
+
+Settings:
+  $CONFIG
+  Change them with: $PROG --setup   (or media-setup)
+
+Sorting edited photos (--sort-exports):
+  Export from your photo editor to $EXPORT_INBOX,
+  keeping the file name. Each photo is moved to the same brand, year and
+  event folder as its original, under $EXPORT_ROOT, e.g.
+    $EXPORT_ROOT/Canon/2025/08 Holiday/20250820-143000-1234-Holiday.jpg
+  A photo exported again replaces the earlier version.
+
+Log and statistics are kept in $STATE/
+HELP
+}
+
+show_copyright() {
+    cat <<COPYRIGHT
+$PROG $VERSION
+Copyright (c) 2026 $AUTHOR
+
+Free software under the MIT License: you may use, modify and share
+this script freely, as long as the copyright notice and the license
+are kept. The script is provided as is, without any warranty.
+
+The full license text is at the top of the script file.
+COPYRIGHT
+}
+
+show_changelog() {
+    echo "$PROG – changelog"
+    echo
+    sed -n '/^# Changelog:/,/^#$/p' "$0" | sed '1d;$d' | sed 's/^#   \{0,1\}//'
+}
+
+# --- Statistics ----------------------------------------------------------
+show_stats() {
+    local since
+    if [ -f "$RESETFILE" ]; then
+        since=$(cat "$RESETFILE")
+    else
+        since=0
+    fi
+    if [ ! -s "$RECORDS" ]; then
+        echo "$PROG $VERSION"
+        echo
+        echo "Nothing has been imported yet."
+        return
+    fi
+    local year
+    year=$(date +%Y)
+    echo
+    echo "${BOLD}📊 $PROG statistics${RESET}"
+    awk -F'\t' -v since="$since" -v year="$year" \
+        -v B="$BOLD" -v D="$DIM" -v R="$RESET" -v C="$CYAN" '
+        function fmt(n,   s) {   # 1247 -> 1 247
+            s = n ""
+            while (s ~ /[0-9][0-9][0-9][0-9]/) sub(/[0-9][0-9][0-9]($| )/, " &", s)
+            sub(/^ /, "", s); gsub(/  /, " ", s)
+            return s
+        }
+        function sortkeys(arr, out,   k, n, i, j, t) {   # sorted keys -> out[1..n]
+            n = 0; for (k in arr) out[++n] = k
+            for (i = 2; i <= n; i++) { t = out[i]; for (j = i - 1; j > 0 && out[j] > t; j--) out[j+1] = out[j]; out[j+1] = t }
+            return n
+        }
+        function pl(n, w) { return fmt(n) " " w (n == 1 ? "" : "s") }
+        function head(t) { printf "\n%s%s── %s %s", C, B, t, R; printf "%s", C; for (i=length(t); i<44; i++) printf "─"; printf "%s\n\n", R }
+        $1 >= since {
+            n++
+            if (first == "" || $1 < first) first = $1
+            if ($8 == "photo") p++; else v++
+            if (strftime("%Y", $1) == year) { if ($8 == "photo") py++; else vy++ }
+            imports[$2 "|" $3] = 1
+            cam = $5; if ($6 != "-" && $6 != "") cam = cam "  " D "(" $6 ")" R
+            if ($8 == "photo") cp[cam]++; else cv[cam]++
+            cams[cam] = 1
+            if ($7 != "-" && $7 != "" && $8 == "photo") lens[$7]++
+        }
+        END {
+            if (n == 0) { print ""; print "Nothing imported since the last reset (" strftime("%Y-%m-%d", since) ")."; exit }
+            ni = 0; for (k in imports) ni++
+            head("Total")
+            printf "  %-18s %s, %s\n", "Imported:", pl(p+0, "photo"), pl(v+0, "video")
+            printf "  %-18s %s, %s\n", "Imported in " year ":", pl(py+0, "photo"), pl(vy+0, "video")
+            printf "  %-18s %s\n", "Imports:", fmt(ni)
+            if (since > 0) printf "  %-18s %s  %s(last reset)%s\n", "Since:", strftime("%Y-%m-%d", since), D, R
+            else           printf "  %-18s %s  %s(first import)%s\n", "Since:", strftime("%Y-%m-%d", first), D, R
+            head("By camera")
+            nc = sortkeys(cams, cs)
+            for (i = 1; i <= nc; i++) { c = cs[i]; printf "  %s\n      %s, %s\n", c, pl(cp[c]+0, "photo"), pl(cv[c]+0, "video") }
+            nl = 0; for (l in lens) nl++
+            if (nl > 0) {
+                head("By lens (photos)")
+                nl = sortkeys(lens, ls)
+                for (i = 1; i <= nl; i++) printf "  %-32s %8s\n", ls[i], fmt(lens[ls[i]])
+            }
+            print ""
+        }' "$RECORDS"
+}
+
+reset_stats() {
+    echo
+    echo "This resets the statistics to zero."
+    info "The import history is kept, and imported files are still recognised."
+    echo
+    read -rp "${BOLD}Reset the statistics?${RESET} [y/N] " A
+    if yes_answer "$A"; then
+        mkdir -p "$STATE"
+        date +%s > "$RESETFILE"
+        echo "$(date '+%Y-%m-%d %H:%M')  -- statistics reset --" >> "$LOGFILE"
+        echo
+        ok "Statistics reset."
+    else
+        echo
+        info "Cancelled. Nothing was changed."
+    fi
+}
+
+# --- Sort edited photos from the inbox -------------------------------------
+sort_exports() {
+    echo
+    echo "${BOLD}🗂  $PROG ${VERSION} – sorting edited photos${RESET}"
+    if [ ! -d "$EXPORT_INBOX" ] || [ -z "$(find "$EXPORT_INBOX" -maxdepth 1 -type f -print -quit)" ]; then
+        echo
+        info "  Nothing to sort: $EXPORT_INBOX is empty."
+        echo
+        return
+    fi
+    local tmp; tmp=$(mktemp -d)
+
+    # Where are the originals?  key|relative folder
+    #   from the files in the archive, and from the import history
+    #   (so it also works for originals that have been moved away)
+    {
+        [ -d "$WORK_ROOT" ] && find "$WORK_ROOT" -type f -printf '%P\n' | awk -v w="$WORK_DIR" '
+            { f = $0; sub(/.*\//, "", f); d = $0; sub(/\/[^\/]*$/, "", d)
+              if (match(f, /^[0-9]{8}-[0-9]{6}-[0-9]+-/)) print substr(f, 1, RLENGTH-1) "|" w "/" d }'
+        [ -d "$PHOTO_ROOT" ] && find "$PHOTO_ROOT" -type f -printf '%P\n' | awk '
+            { f = $0; sub(/.*\//, "", f); d = $0; sub(/\/[^\/]*$/, "", d)
+              if (match(f, /^[0-9]{8}-[0-9]{6}-[0-9]+-/)) print substr(f, 1, RLENGTH-1) "|" d }'
+        [ -f "$RECORDS" ] && awk -F'\t' -v root="$PHOTO_ROOT/" -v wroot="$WORK_ROOT/" -v w="$WORK_DIR" '
+            $8 == "photo" && index($10, wroot) == 1 {
+                d = substr($10, length(wroot) + 1); sub(/\/[^\/]*$/, "", d); print $9 "|" w "/" d; next }
+            $8 == "photo" && index($10, root) == 1 {
+                d = substr($10, length(root) + 1); sub(/\/[^\/]*$/, "", d); print $9 "|" d }' "$RECORDS"
+    } | awk -F'|' '!seen[$1]++' > "$tmp/where"
+
+    local moved=0 unknown=0 replaced=0
+    : > "$tmp/moved"; : > "$tmp/unknown"
+    while IFS= read -r -d '' F; do
+        local NAME KEY REL
+        NAME=$(basename "$F")
+        KEY=""
+        [[ "$NAME" =~ ^([0-9]{8}-[0-9]{6}-[0-9]+)- ]] && KEY="${BASH_REMATCH[1]}"
+        REL=""
+        [ -n "$KEY" ] && REL=$(awk -F'|' -v k="$KEY" '$1==k { print $2; exit }' "$tmp/where")
+        if [ -z "$REL" ]; then
+            unknown=$((unknown + 1)); echo "$NAME" >> "$tmp/unknown"
+            continue
+        fi
+        mkdir -p "$EXPORT_ROOT/$REL"
+        [ -e "$EXPORT_ROOT/$REL/$NAME" ] && replaced=$((replaced + 1))
+        if mv -f "$F" "$EXPORT_ROOT/$REL/$NAME"; then
+            moved=$((moved + 1)); echo "$REL" >> "$tmp/moved"
+        fi
+    done < <(find "$EXPORT_INBOX" -maxdepth 1 -type f -print0)
+
+    echo
+    if [ "$moved" -gt 0 ]; then
+        ok "$moved photo(s) sorted:"
+        sort "$tmp/moved" | uniq -c | while read -r N D; do
+            printf '    %s%4d%s  %s\n' "$BOLD" "$N" "$RESET" "$EXPORT_ROOT/$D"
+        done
+        [ "$replaced" -gt 0 ] && info "  $replaced of them replaced an earlier export."
+    fi
+    if [ "$unknown" -gt 0 ]; then
+        echo
+        fail "$unknown file(s) left in the inbox – no matching original found:"
+        sed 's/^/    /' "$tmp/unknown"
+        info "  Only photos imported with $PROG and exported with their file name kept can be sorted."
+    fi
+    echo
+    rm -rf "$tmp"
+}
+
+# --- Command line options ------------------------------------------------
+CARD_ARG=""; NEXT_CARD=0
+for ARG in "$@"; do
+    if [ "$NEXT_CARD" -eq 1 ]; then CARD_ARG="${ARG%/}"; NEXT_CARD=0; continue; fi
+    case "$ARG" in
+        -v|--version)          echo "$PROG $VERSION"; exit 0 ;;
+        -h|--help)             show_help; exit 0 ;;
+        --copyright|--license) show_copyright; exit 0 ;;
+        --changelog)           show_changelog; exit 0 ;;
+        --setup)               run_setup; exit $? ;;
+        --stats)               show_stats; exit 0 ;;
+        --reset-stats)         reset_stats; exit 0 ;;
+        --sort-exports)        SORT_EXPORTS=1 ;;
+        --no-notify)           NOTIFY="off" ;;
+        --card)                NEXT_CARD=1 ;;
+        *)  echo "Unknown option: $ARG"; echo; show_help; exit 1 ;;
+    esac
+done
+[ "$NEXT_CARD" -eq 1 ] && { fail "--card needs a folder, e.g. --card /media/$USER/SDCARD"; exit 1; }
+
+# --- First run: ask the setup questions ----------------------------------
+if [ "$HAVE_CONFIG" -eq 0 ]; then
+    if [ ! -t 0 ]; then
+        fail "No settings yet. Run media-setup (or $PROG --setup) first."; exit 1
+    fi
+    echo
+    echo "${BOLD}Welcome to $PROG!${RESET} This is the first run, so a few questions first."
+    run_setup || exit 1
+    load_config || exit 1
+    derive_settings
+fi
+
+if [ "${SORT_EXPORTS:-0}" -eq 1 ]; then sort_exports; exit 0; fi
+
+if [ -z "$PHOTO_EXT$VIDEO_EXT" ]; then
+    fail "No file types chosen. Run $PROG --setup."; exit 1
+fi
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+echo
+echo "${BOLD}📷 $PROG ${VERSION}${RESET}"
+
+# --- 0. Check that required programs are installed -----------------------
+if ! command -v exiftool >/dev/null; then
+    echo
+    fail "The program ${BOLD}exiftool${RESET} is not installed. It is needed to read the files."
+    echo
+    info "  Install it, e.g. on Debian/Ubuntu:"
+    echo "    sudo apt install libimage-exiftool-perl"
+    echo
+    info "  Then run $PROG again."
+    exit 1
+fi
+
+# --- 1. Find the SD card -------------------------------------------------
+if [ -n "$CARD_ARG" ]; then
+    [ -d "$CARD_ARG" ] || { fail "Folder not found: $CARD_ARG"; exit 1; }
+    CARDS=("$(realpath -- "$CARD_ARG")")
+    [ -d "${CARDS[0]}/DCIM" ] && CARDS=("${CARDS[0]}/DCIM")
+else
+    mapfile -t CARDS < <(find "$CARD_ROOT" -maxdepth 2 -type d -name DCIM 2>/dev/null | sort)
+fi
+if [ "${#CARDS[@]}" -eq 0 ]; then
+    echo
+    fail "Could not find an SD card in $CARD_ROOT."
+    info "  Is it inserted, and have you opened it in your file manager?"
+    info "  You can also point to it: $PROG --card FOLDER"
+    exit 1
+elif [ "${#CARDS[@]}" -eq 1 ]; then
+    CARD="${CARDS[0]}"
+else
+    heading "Several cards found"
+    for i in "${!CARDS[@]}"; do
+        printf '  %s%d)%s  %s\n' "$BOLD" "$((i + 1))" "$RESET" "${CARDS[$i]}"
+    done
+    echo
+    read -rp "${BOLD}Which card?${RESET} " C
+    if ! [[ "$C" =~ ^[0-9]+$ ]] || [ "$C" -lt 1 ] || [ "$C" -gt "${#CARDS[@]}" ]; then
+        fail "Not a valid choice."
+        exit 1
+    fi
+    CARD="${CARDS[$((C - 1))]}"
+fi
+echo
+ok "Found the card: $CARD"
+info "  Reading the card ..."
+
+# --- 2. Read every photo and video on the card ---------------------------
+EXT_ARGS=()
+for e in $PHOTO_EXT $VIDEO_EXT; do EXT_ARGS+=(-ext "$e"); done
+
+exiftool -q -q -f -r "${EXT_ARGS[@]}" \
+    -p '$Directory/$FileName|$Make|$Model|$SerialNumber|$LensModel|$DateTimeOriginal|${QuickTime:CreateDate}' \
+    "$CARD" > "$TMP/raw" 2>/dev/null
+
+# Subtitle files (.SRT) belonging to videos
+find "$CARD" -type f -iname '*.srt' > "$TMP/srt"
+
+# Photos and videos of types not chosen in the settings (they are not imported)
+OTHER_TYPES=$(find "$CARD" -type f -not -name '.*' -printf '%f\n' | awk -v all="$ALL_KNOWN_EXT" -v use="$PHOTO_EXT $VIDEO_EXT" '
+    BEGIN { n = split(all, a, " "); for (i=1; i<=n; i++) known[a[i]] = 1
+            n = split(use, a, " "); for (i=1; i<=n; i++) used[a[i]] = 1 }
+    { e = $0; if (e !~ /\./) next; sub(/.*\./, "", e); e = toupper(e)
+      if ((e in known) && !(e in used)) c[e]++ }
+    END { s = ""; for (e in c) s = s (s == "" ? "" : ", ") c[e] " " e; print s }')
+
+# Build one line per file:
+#   type|brand|model|serial|lens|datetime14|number|path|ext|srt
+awk -F'|' -v raw="$RAW_EXT" -v vid="$VIDEO_EXT" -v own="$OWN_MODELS" -v other="$OTHER_DIR" '
+    BEGIN {
+        n = split(raw, a, " "); for (i=1; i<=n; i++) israw[a[i]] = 1
+        n = split(vid, a, " "); for (i=1; i<=n; i++) isvid[a[i]] = 1
+        n = split(own, a, "|"); for (i=1; i<=n; i++) ownm[tolower(a[i])] = 1
+    }
+    FILENAME == ARGV[1] {   # SRT list: key = lowercase dir/stem
+        s = $0; k = tolower(s); sub(/\.[^.\/]*$/, "", k); srt[k] = s; next
+    }
+    function digits14(s,   t) {
+        t = s; gsub(/[^0-9]/, "", t)
+        if (length(t) < 14 || substr(t,1,4) == "0000") return ""
+        return substr(t, 1, 14)
+    }
+    {
+        path = $1
+        file = path; sub(/.*\//, "", file)
+        ext = file; sub(/.*\./, "", ext); EXT = toupper(ext)
+        stem = file; sub(/\.[^.]*$/, "", stem)
+        dir = path; sub(/\/[^\/]*$/, "", dir)
+        type = (EXT in isvid) ? "video" : "photo"
+
+        # Brand: from the file, otherwise from the file name
+        make = $2
+        if (make == "-" || make == "") {
+            if (toupper(file) ~ /^DJI_/) make = "DJI"; else make = other
+        }
+        split(make, w, " "); brand = w[1]
+        if (toupper(brand) == "CANON") brand = "Canon"
+
+        model = $3; serial = $4; lens = $5
+        if (model == "") model = "-"
+        if (serial == "") serial = "-"
+        if (lens == "") lens = "-"
+
+        # Own cameras only (OWN_MODELS): other models go to the "other" folder.
+        # DJI videos often have no model in the file; they count as own.
+        if (own != "" && !(tolower(model) in ownm) && !(brand == "DJI" && model == "-"))
+            brand = other
+
+        # Date: DateTimeOriginal, otherwise the QuickTime date of videos
+        dt = digits14($6)
+        if (dt == "") dt = digits14($7)
+        if (dt == "") { nodate++; next }
+
+        # Number: the last group of digits in the file name
+        num = stem
+        if (match(num, /[0-9]+[^0-9]*$/)) { num = substr(num, RSTART); sub(/[^0-9]+$/, "", num) } else num = "0000"
+
+        k = tolower(dir "/" stem)
+        s = (type == "video" && (k in srt)) ? srt[k] : "-"
+
+        line[++N] = type "|" brand "|" model "|" serial "|" lens "|" dt "|" num "|" path "|" ext "|" s
+        group[N] = (type == "photo") ? k : ""
+        if (type == "photo" && (EXT in israw)) hasraw[k] = 1
+        israwf[N] = (EXT in israw)
+    }
+    END {
+        for (i=1; i<=N; i++) {
+            # Photos: skip the JPG when a RAW with the same name exists
+            if (group[i] != "" && !israwf[i] && (group[i] in hasraw)) continue
+            print line[i]
+        }
+        if (nodate > 0) print nodate > "/dev/stderr"
+    }' "$TMP/srt" "$TMP/raw" > "$TMP/files" 2> "$TMP/nodate"
+
+# Fill in missing camera model and serial number (e.g. DJI videos) when the
+# card holds only one camera of that brand
+awk -F'|' -v OFS='|' '
+    NR == FNR {
+        if ($3 != "-" && $4 != "-") {
+            if (!(($2, $3 "|" $4) in seen)) { seen[$2, $3 "|" $4] = 1; nb[$2]++; nm[$2, $3]++ }
+            one[$2] = $3 "|" $4; ser[$2, $3] = $4
+        }
+        next
+    }
+    {
+        if ($3 == "-" && nb[$2] == 1) { split(one[$2], q, "|"); $3 = q[1]; $4 = q[2] }
+        else if ($3 != "-" && $4 == "-" && nm[$2, $3] == 1) $4 = ser[$2, $3]
+        print
+    }' "$TMP/files" "$TMP/files" > "$TMP/files2"
+
+# Convert UTC clocks to local time for the brands listed in UTC_BRANDS
+: > "$TMP/files3"
+while IFS='|' read -r T B M S L DT N P E SRT; do
+    for U in $UTC_BRANDS; do
+        if [ "${U,,}" = "${B,,}" ]; then
+            DT=$(date -d "${DT:0:4}-${DT:4:2}-${DT:6:2} ${DT:8:2}:${DT:10:2}:${DT:12:2} UTC" +%Y%m%d%H%M%S)
+        fi
+    done
+    [ "$M" != "-" ] && [[ "${M,,}" != "${B,,}"* ]] && [ "$B" != "$OTHER_DIR" ] && M="$B $M"
+    KEY="${DT:0:8}-${DT:8:6}-$N"
+    echo "$T|$B|$M|$S|$L|$KEY|$P|$E|$SRT" >> "$TMP/files3"
+done < "$TMP/files2"
+sort -t'|' -k6,6 "$TMP/files3" > "$TMP/media"
+#   media: type|brand|model|serial|lens|key|path|ext|srt
+
+if [ ! -s "$TMP/media" ]; then
+    fail "No photos or videos found on the card."
+    [ -n "$OTHER_TYPES" ] && info "  Found only file types you did not choose in the settings: $OTHER_TYPES"
+    exit 0
+fi
+NODATE=$(cat "$TMP/nodate" 2>/dev/null)
+if [ -n "$NODATE" ] && [ "$NODATE" -gt 0 ]; then
+    info "  $NODATE file(s) without a date were skipped."
+fi
+[ -n "$OTHER_TYPES" ] && info "  Not chosen in the settings, so skipped: $OTHER_TYPES"
+
+# --- What has already been imported? -------------------------------------
+# From the import history, and from the files in the archive
+update_status() {
+    {
+        [ -f "$RECORDS" ] && awk -F'\t' '{ print $8 "|" $4 "|" $9 }' "$RECORDS"
+        local -a ROOTS=("$PHOTO_ROOT")
+        [ "$VIDEO_ROOT" != "$PHOTO_ROOT" ] && ROOTS+=("$VIDEO_ROOT")
+        for R in "${ROOTS[@]}"; do
+            [ -d "$R" ] || continue
+            find "$R" -type f -printf '%P\n' | awk -F'/' -v vid="$ALL_VIDEO_EXT" -v brands="$BRAND_FOLDERS" '
+                BEGIN { n = split(vid, a, " "); for (i=1; i<=n; i++) isvid[a[i]] = 1 }
+                { f = $NF; e = f; sub(/.*\./, "", e); t = (toupper(e) in isvid) ? "video" : "photo"
+                  b = (brands == "yes" && NF >= 4) ? $1 : "*"
+                  if (match(f, /^[0-9]{8}-[0-9]{6}-[0-9]+-/)) print t "|" b "|" substr(f, 1, RLENGTH-1) }'
+        done
+    } | sort -u > "$TMP/imported"
+    #   status: media line + |1 or |0
+    awk -F'|' 'FILENAME==ARGV[1] { imp[$0]=1; next }
+               { print $0 "|" (((($1 "|" $2 "|" $6) in imp) || (($1 "|*|" $6) in imp)) ? 1 : 0) }' \
+        "$TMP/imported" "$TMP/media" > "$TMP/status"
+    #   dates: date|photos|videos|imported
+    awk -F'|' '{ d=substr($6,1,8); if ($1=="photo") p[d]++; else v[d]++; i[d]+=$10; all[d]=1 }
+               END { for (d in all) print d "|" p[d]+0 "|" v[d]+0 "|" i[d]+0 }' \
+        "$TMP/status" | sort > "$TMP/dates"
+}
+
+update_status
+
+# =========================================================================
+#  PART 1: Plan – pick dates and event, as many times as you like
+# =========================================================================
+: > "$TMP/queued"
+JOBS=0
+EVENTS=(); EVENT_FILES=(); DATE_TEXTS=(); FIRSTS=(); WORKS=()
+
+# Ask "private or work?" (only when WORK_SPLIT is on). Prints 1 for work.
+ask_work() {
+    local A
+    [ "$WORK_SPLIT" = yes ] || { echo ""; return; }
+    read -rp "${BOLD}Private or work?${RESET} [P/w] " A
+    case "$A" in w|W) echo 1 ;; *) echo "" ;; esac
+}
+
+while true; do
+    heading "On the card"
+    NR=0
+    while IFS='|' read -r D P V I; do
+        NR=$((NR + 1))
+        N=$((P + V))
+        if [ "$P" -gt 0 ]; then WHAT=$(printf '%5s  %-10s' "$P" "photo$([ "$P" -ne 1 ] && echo s)"); else WHAT=$(printf '%17s' ""); fi
+        if [ "$V" -gt 0 ]; then WHAT+=$(printf '%3s %-7s' "$V" "video$([ "$V" -ne 1 ] && echo s)"); else WHAT+=$(printf '%11s' ""); fi
+        Q_EVENT=$(awk -F'|' -v d="$D" '$1==d { print $2 }' "$TMP/queued")
+        if [ -n "$Q_EVENT" ]; then
+            printf '  %s%2d)  %s %s  → %s%s\n' "$CYAN" "$NR" "$(nice_date "$D")" "$WHAT" "$Q_EVENT" "$RESET"
+        elif [ "$I" -eq "$N" ]; then
+            printf '  %s%2d)  %s %s  ✔ imported%s\n' "$DIM" "$NR" "$(nice_date "$D")" "$WHAT" "$RESET"
+        elif [ "$I" -gt 0 ]; then
+            printf '  %s%2d)%s  %s %s  %s%d of %d imported%s\n' "$BOLD" "$NR" "$RESET" "$(nice_date "$D")" "$WHAT" "$YELLOW" "$I" "$N" "$RESET"
+        else
+            printf '  %s%2d)%s  %s %s\n' "$BOLD" "$NR" "$RESET" "$(nice_date "$D")" "$WHAT"
+        fi
+    done < "$TMP/dates"
+    DATE_COUNT=$NR
+
+    echo
+    info "Pick the dates that belong to the same event, e.g. 1-3 or 1 2 4."
+    if [ "$JOBS" -eq 0 ]; then info "Just press Enter to quit."
+    else info "Just press Enter when you are done planning."; fi
+    echo
+    read -rp "${BOLD}Dates:${RESET} " CHOICE
+    [ -z "$CHOICE" ] && break
+
+    PICKED=(); VALID=1
+    for PART in ${CHOICE//,/ }; do
+        if [[ "$PART" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            for ((k=BASH_REMATCH[1]; k<=BASH_REMATCH[2]; k++)); do PICKED+=("$k"); done
+        elif [[ "$PART" =~ ^[0-9]+$ ]]; then
+            PICKED+=("$PART")
+        else
+            VALID=0
+        fi
+    done
+    for k in "${PICKED[@]}"; do
+        if [ "$k" -lt 1 ] || [ "$k" -gt "$DATE_COUNT" ]; then VALID=0; fi
+    done
+    if [ "$VALID" -eq 0 ] || [ "${#PICKED[@]}" -eq 0 ]; then
+        echo
+        fail "Did not understand «$CHOICE». Use numbers from the list, e.g. 1-3 or 1 2 4."
+        continue
+    fi
+
+    printf '%s\n' "${PICKED[@]}" | sort -nu > "$TMP/picked_nr"
+    awk -F'|' 'FILENAME==ARGV[1] { v[$1]=1; next } (FNR in v) { print $1 }' \
+        "$TMP/picked_nr" "$TMP/dates" > "$TMP/picked_dates"
+
+    TAKEN=$(awk -F'|' 'FILENAME==ARGV[1] { k[$1]=1; next } ($1 in k) { print $1 }' \
+        "$TMP/queued" "$TMP/picked_dates")
+    if [ -n "$TAKEN" ]; then
+        echo
+        fail "These dates are already planned: $(for d in $TAKEN; do printf '%s ' "$(nice_date "$d")"; done)"
+        continue
+    fi
+
+    FIRST=$(head -n 1 "$TMP/picked_dates")
+    DATE_TEXT=$(while read -r d; do nice_date "$d"; done < "$TMP/picked_dates" | paste -sd ',' | sed 's/,/, /g')
+
+    info "  Selected: $DATE_TEXT"
+    echo
+    WORK=$(ask_work)
+    [ -n "$WORK" ] && info "  Work: $WORK_DIR"
+    read -rp "${BOLD}Event${RESET} (e.g. Holiday): " EVENT
+    if [ -z "$EVENT" ] || [[ "$EVENT" == */* ]]; then
+        echo
+        fail "You need to type an event name (without /)."
+        continue
+    fi
+
+    # Files from the selected dates that are not imported yet
+    awk -F'|' 'FILENAME==ARGV[1] { v[$1]=1; next } (substr($6,1,8) in v) && $10==0' \
+        "$TMP/picked_dates" "$TMP/status" > "$TMP/job_$JOBS"
+    COUNT=$(wc -l < "$TMP/job_$JOBS")
+
+    if [ "$COUNT" -eq 0 ]; then
+        echo
+        ok "Everything from these dates is already imported."
+        continue
+    fi
+
+    EVENTS+=("$EVENT")
+    WORKS+=("$WORK")
+    EVENT_FILES+=("$(echo "$EVENT" | tr ' ' '-')")
+    DATE_TEXTS+=("$DATE_TEXT")
+    FIRSTS+=("$FIRST")
+    while read -r d; do echo "$d|$EVENT" >> "$TMP/queued"; done < "$TMP/picked_dates"
+    JOBS=$((JOBS + 1))
+
+    NP=$(awk -F'|' '$1=="photo"' "$TMP/job_$((JOBS - 1))" | wc -l)
+    NV=$((COUNT - NP))
+    echo
+    if [ -n "$WORK" ]; then WTXT=" – work"; else WTXT=""; fi
+    ok "«$EVENT» added ($(plural "$NP" photo), $(plural "$NV" video))$WTXT."
+    echo
+    read -rp "${BOLD}Add more events?${RESET} [y/N] " MORE
+    yes_answer "$MORE" || break
+done
+
+# Destination folder for a file:  dest_folder TYPE BRAND JOB
+dest_folder() {
+    local root ev
+    if [ "$FOLDER_LEVEL" = year ]; then ev="${EVENTS[$3]}"
+    else ev="${FIRSTS[$3]:4:2} ${EVENTS[$3]}"; fi
+    if [ -n "${WORKS[$3]}" ]; then      # work: no brand folder, photos and videos together
+        echo "$WORK_ROOT/${FIRSTS[$3]:0:4}/$ev"; return
+    fi
+    if [ "$1" = photo ]; then root="$PHOTO_ROOT"; else root="$VIDEO_ROOT"; fi
+    [ "$BRAND_FOLDERS" = yes ] && root="$root/$2"
+    echo "$root/${FIRSTS[$3]:0:4}/$ev"
+}
+
+# =========================================================================
+#  PART 2: Confirm and copy everything
+# =========================================================================
+if [ "$JOBS" -gt 0 ]; then
+    TOTAL=0
+    heading "Ready to copy"
+    for ((j=0; j<JOBS; j++)); do
+        NP=$(awk -F'|' '$1=="photo"' "$TMP/job_$j" | wc -l)
+        NV=$(awk -F'|' '$1=="video"' "$TMP/job_$j" | wc -l)
+        if [ -n "${WORKS[$j]}" ]; then echo "  ${BOLD}${EVENTS[$j]}${RESET}  ${YELLOW}(work)${RESET}"
+        else echo "  ${BOLD}${EVENTS[$j]}${RESET}"; fi
+        echo "    ${DIM}Files:${RESET}   $(plural "$NP" photo), $(plural "$NV" video)"
+        echo "    ${DIM}Dates:${RESET}   ${DATE_TEXTS[$j]}"
+        FIRSTLINE=1
+        cut -d'|' -f1,2 "$TMP/job_$j" | sort -u | while IFS='|' read -r T B; do
+            dest_folder "$T" "$B" "$j"
+        done | sort -u | while IFS= read -r F; do
+            if [ "$FIRSTLINE" -eq 1 ]; then LBL="To:"; FIRSTLINE=0; else LBL=""; fi
+            printf '    %s%-8s%s %s\n' "$DIM" "$LBL" "$RESET" "$F"
+        done
+        echo
+        TOTAL=$((TOTAL + NP + NV))
+    done
+    echo "  ${BOLD}Total:${RESET}   $TOTAL files in $JOBS event(s)"
+    echo
+    info "  The originals stay on the card."
+    echo
+    read -rp "${BOLD}Copy everything now?${RESET} [y/N] " ANSWER
+
+    if ! yes_answer "$ANSWER"; then
+        echo
+        info "Cancelled. Nothing has been copied."
+    else
+        : > "$TMP/copied"
+        SESSION=$(date +%s)
+        for ((j=0; j<JOBS; j++)); do
+            heading "Copying: ${EVENTS[$j]}  ($((j + 1)) of $JOBS)"
+            COUNT=$(wc -l < "$TMP/job_$j")
+            i=0; DONE=0; SKIPPED=0
+            while IFS='|' read -r T B M S L KEY P E SRT _; do
+                i=$((i + 1))
+                FOLDER=$(dest_folder "$T" "$B" "$j")
+                mkdir -p "$FOLDER"
+                DST="$FOLDER/$KEY-${EVENT_FILES[$j]}.$E"
+                if [ -e "$DST" ]; then
+                    SKIPPED=$((SKIPPED + 1))
+                else
+                    cp --preserve=timestamps "$P" "$DST" && {
+                        DONE=$((DONE + 1))
+                        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                            "$P" "$DST" "$T" "$B" "$M" "$S" "$L" "$KEY" "$j" "media" >> "$TMP/copied"
+                    }
+                    # The subtitle file (.SRT) follows its video
+                    if [ "$SRT" != "-" ]; then
+                        SDST="${DST%.*}.${SRT##*.}"
+                        if [ ! -e "$SDST" ] && cp --preserve=timestamps "$SRT" "$SDST"; then
+                            printf '%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t%s\n' \
+                                "$SRT" "$SDST" "$j" "srt" >> "$TMP/copied"
+                        fi
+                    fi
+                fi
+                progress "$i" "$COUNT" "Copying"
+            done < "$TMP/job_$j"
+            echo
+            echo
+            ok "$DONE of $COUNT files copied."
+            [ "$SKIPPED" -gt 0 ] && info "  $SKIPPED already existed and were skipped."
+        done
+
+        # --- Verify all copies --------------------------------------
+        CHECK=$(wc -l < "$TMP/copied")
+        heading "Verifying the copies"
+        echo "${GREEN}${BOLD}→ You can start working with the files now.${RESET}"
+        info "  Meanwhile I check that the copies are identical to the originals."
+        echo
+        ERRORS=0; i=0
+        : > "$TMP/errors"; : > "$TMP/good"
+        while IFS=$'\t' read -r SRC DST T B M S L KEY J KIND; do
+            i=$((i + 1))
+            progress "$i" "$CHECK" "Verifying"
+            if cmp -s "$SRC" "$DST"; then
+                [ "$KIND" = media ] && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "$SESSION" "${EVENTS[$J]}" "$J" "$B" "$M" "$S" "$L" "$T" "$KEY" "$DST" >> "$TMP/good"
+            else
+                ERRORS=$((ERRORS + 1))
+                echo "$DST" >> "$TMP/errors"
+                rm -f "$DST"
+            fi
+        done < "$TMP/copied"
+        echo
+        echo
+
+        # --- Save to history and log --------------------------------
+        mkdir -p "$STATE"
+        # records.tsv columns:
+        #   1 time  2 import-id  3 event  4 brand  5 model  6 serial  7 lens
+        #   8 type  9 key  10 path
+        awk -F'\t' -v OFS='\t' '{ print $1, $1 "-" $3, $2, $4, $5, $6, $7, $8, $9, $10 }' \
+            "$TMP/good" >> "$RECORDS"
+        for ((j=0; j<JOBS; j++)); do
+            NP=$(awk -F'\t' -v j="$j" '$3==j && $8=="photo"' "$TMP/good" | wc -l)
+            NV=$(awk -F'\t' -v j="$j" '$3==j && $8=="video"' "$TMP/good" | wc -l)
+            [ $((NP + NV)) -eq 0 ] && continue
+            if [ "$ERRORS" -eq 0 ]; then RES="verified OK"; else RES="$ERRORS error(s)"; fi
+            printf '%s  %-20s %-11s %-10s  %s   %s\n' \
+                "$(date '+%Y-%m-%d %H:%M')" "${EVENTS[$j]}" "$(plural "$NP" photo)," "$(plural "$NV" video)" \
+                "${DATE_TEXTS[$j]}" "$RES" >> "$LOGFILE"
+        done
+
+        if [ "$ERRORS" -eq 0 ]; then
+            ok "Verification done: all $CHECK files are OK."
+            notify "Verification done: all $CHECK files are OK."
+        else
+            fail "${BOLD}WARNING: $ERRORS copies did not match the original:${RESET}"
+            sed 's/^/    /' "$TMP/errors"
+            info "  The bad copies have been deleted. Run the import again to retry."
+            notify "WARNING: $ERRORS files were not copied correctly. See the terminal."
+        fi
+    fi
+fi
+
+# =========================================================================
+#  PART 3: Card status and eject
+# =========================================================================
+update_status
+REMAINING=$(awk -F'|' '$10==0' "$TMP/status" | wc -l)
+heading "Card status"
+info "  The originals are still on the card."
+echo
+if [ "$REMAINING" -eq 0 ]; then
+    ok "${GREEN}${BOLD}Everything on the card is imported.${RESET}"
+    if [ -n "$OTHER_TYPES" ] || [ "${NODATE:-0}" -gt 0 ]; then
+        [ -n "$OTHER_TYPES" ] && fail "${BOLD}But these files were not imported (type not chosen):${RESET} $OTHER_TYPES"
+        [ "${NODATE:-0}" -gt 0 ] && fail "${BOLD}But $NODATE file(s) without a date were not imported.${RESET}"
+        info "  Copy them some other way before you format the card."
+    else
+        info "  The card can be formatted – do it in the camera or drone."
+        info "  Make sure your archive is backed up first."
+    fi
+else
+    fail "${BOLD}$REMAINING file(s) on the card are not imported yet.${RESET}"
+    info "  Do not format the card until they are imported."
+fi
+
+MOUNTPOINT=$(dirname "$CARD")
+DEVICE=""
+if [ -z "$CARD_ARG" ] && command -v udisksctl >/dev/null; then
+    DEVICE=$(findmnt -n -o SOURCE --target "$MOUNTPOINT" 2>/dev/null)
+fi
+if [ -n "$DEVICE" ]; then
+    echo
+    read -rp "${BOLD}Eject the SD card now?${RESET} [y/N] " EJECT
+    if yes_answer "$EJECT"; then
+        cd "$HOME" || exit 1
+        echo
+        if udisksctl unmount -b "$DEVICE" >/dev/null 2>&1; then
+            ok "The SD card is ejected. You can safely remove it."
+        else
+            fail "Could not eject the card."
+            info "  Close any file manager windows showing the card, and eject it there."
+        fi
+    fi
+fi
+echo

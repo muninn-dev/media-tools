@@ -1,0 +1,157 @@
+# media-tools
+
+Two small Bash scripts for keeping a photo and video archive tidy:
+
+- **media-import** copies photos and videos from camera and drone SD cards
+  into your archive, renamed and sorted by brand, year and event. It also
+  checks every copy against the original.
+- **media-organize** moves old photos and videos that are already in your
+  archive into the same structure.
+
+A third script, **media-setup**, asks how you want things organised. It runs
+by itself the first time you start either of the two scripts.
+
+The result looks like this, depending on your settings:
+
+```
+Media/
+├── Photo/
+│   ├── Canon/2025/08 Holiday/20250820-143000-1234-Holiday.CR3
+│   └── DJI/2025/08 Holiday/20250821-101500-0007-Holiday.DNG
+├── Video/
+│   └── DJI/2025/08 Holiday/20250821-102000-0042-Holiday.MP4   (+ .SRT)
+└── Export/                      (edited Lightroom/Photoshop exports)
+```
+
+File names are `YYYYMMDD-HHMMSS-NNNN-Event.EXT`: the date and time the photo
+was taken, the camera's own image number, and the event name.
+
+## Requirements
+
+- Linux with Bash 4 or newer, and the usual GNU tools (`find`, `awk`, `cmp`)
+- [exiftool](https://exiftool.org/), required:
+  `sudo apt install libimage-exiftool-perl` (Debian/Ubuntu)
+- `notify-send`, optional, for a desktop notification when verification is done:
+  `sudo apt install libnotify-bin`
+- `udisksctl`, optional, to eject the SD card (part of udisks2)
+
+## Installation
+
+```bash
+git clone https://github.com/muninn-dev/media-tools.git
+cd media-tools
+./install.sh            # copies the three scripts to ~/.local/bin
+```
+
+`install.sh` asks before it replaces a file that already exists. You can also
+copy the three files yourself. Keep `media-setup` in the same folder as the
+other two, or somewhere in your `PATH`.
+
+## Settings
+
+The first time you run `media-import` or `media-organize`, they ask:
+
+1. Where `media-import` should copy to (default `~/Media`)
+2. Where the archive that `media-organize` tidies up is (for example on an
+   external disk)
+3. The folder structure: separate photo and video folders, the folder for
+   exports, and whether there is a folder per camera brand. You can also
+   list your own camera models, so photos from other cameras go to one
+   shared folder.
+4. Event folders by month (`2025/08 Holiday`) or by year (`2025/Holiday`)
+5. Which file types to handle: RAW, JPG/HEIC, PNG, video
+6. Whether `media-import` should ask "Private or work?" for each event
+
+The answers are saved in `~/.config/media-tools/config`. To change them:
+
+```bash
+media-setup              # or: media-import --setup / media-organize --setup
+media-setup --show       # show the current settings
+```
+
+The file is plain `KEY="value"` lines, so you can also edit it by hand.
+A few advanced settings are only in the file:
+
+| Setting | Meaning |
+|---|---|
+| `NOTIFY="off"` | no desktop notification |
+| `UTC_BRANDS="DJI"` | brands whose clock runs on UTC; their times are converted to local time |
+| `EXPORT_INBOX`, `EXPORT_ROOT` | where `media-import --sort-exports` reads from and sorts into |
+| `CARD_ROOT` | where SD cards are mounted (default `/media/$USER`) |
+
+## media-import
+
+```bash
+media-import                   # find the SD card and start
+media-import --card /path/to/card
+media-import --sort-exports    # sort edited photos next to their originals
+media-import --stats           # statistics per camera and lens
+media-import --help
+```
+
+1. Insert the SD card and open it in your file manager, so it is mounted.
+2. Run `media-import`. It lists the dates on the card.
+3. Pick the dates that belong to one event (for example `1-3` or `1 2 4`) and
+   type a name for it. Repeat for more events.
+4. Confirm. Everything is copied, and then every copy is compared byte for
+   byte with the original. The originals stay on the card.
+5. It tells you whether everything on the card is imported, so you know when
+   the card is safe to format.
+
+Notes:
+
+- If a photo exists as both RAW and JPG, only the RAW file is imported.
+- DJI subtitle files (`.SRT`) are copied along with their video.
+- Files that are already imported are skipped, even if you have moved them
+  since. The import history is kept in `~/.local/state/media-tools/`.
+
+## media-organize
+
+> **media-organize does not change anything unless you add `--do`.**
+> Without `--do` it only shows what *would* happen, and writes the full list
+> to `~/media-organize-plan.txt`. Even with `--do` it asks before moving
+> anything.
+>
+> **Test it on a copy first.** Copy a few folders from your archive to a test
+> folder, point the archive setting at it (`media-setup`), and run
+> `media-organize` with and without `--do` until you are happy with the
+> result.
+
+```bash
+# one old folder into one event (month level)
+media-organize "Old/2013/Hiking 07.08" "08 Hiking"         # show the plan
+media-organize "Old/2013/Hiking 07.08" "08 Hiking" --do    # move
+
+# a big mixed folder, split into one folder per month: "05 Unsorted", ...
+media-organize "Old/Phone" "Unsorted" --by-month
+
+# a whole year folder: each subfolder becomes one event, named after the
+# old folder name without dates ("24.06 Wedding" -> "06 Wedding")
+media-organize --year "Old/2020"
+
+media-organize ... --video       # videos instead of photos
+media-organize ... --png         # only PNG files (screenshots)
+media-organize ... --file-date   # use the file time when there is no other date
+media-organize ... --to "Work/Clients"   # put the files in another folder
+media-organize --help
+```
+
+With event folders by year, leave out the month: `"Hiking"` instead of
+`"08 Hiking"`.
+
+How it works:
+
+- Files are only **moved** (renamed) within the archive. Nothing is copied
+  or overwritten.
+- The date comes from the file (EXIF/QuickTime), or else from the file name
+  (`IMG_20140712_183455.jpg` and similar). Files without a date stay where
+  they are.
+- `.xmp` sidecar files follow their RAW file. A JPG that has a RAW twin stays.
+- If a file with the new name already exists, the two are compared. With
+  `--do` it then asks (default No) whether to delete identical copies and
+  JPG twins.
+- Every move and delete is logged in `~/.local/state/media-tools/media-organize.log`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Sturla Martin Kolding.

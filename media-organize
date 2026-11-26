@@ -1,0 +1,717 @@
+#!/bin/bash
+# media-organize: moves old photos and videos in your archive into the same
+# structure that media-import uses, for example
+#   Photo/BRAND/YEAR/MM Event/YYYYMMDD-HHMMSS-NNNN-Event.EXT
+#   Video/BRAND/YEAR/MM Event/...    (--video)
+#   Export/BRAND/YEAR/MM Event/...   (Lightroom/Photoshop exports)
+# The folder layout is chosen with media-setup (asked on the first run).
+#
+# Nothing is changed unless you add --do. Try it on a copy first.
+#
+# Copyright (c) 2026 Sturla Martin Kolding
+# License: MIT (see the LICENSE file)
+#
+# Changelog:
+#   1.0  First public version. Settings are asked on the first run and
+#        saved in ~/.config/media-tools/config (change them with --setup).
+#
+# Usage:
+#   media-organize FOLDER "MM Event"          show what WOULD happen (nothing is moved)
+#   media-organize FOLDER "MM Event" --do     move the files (asks first)
+#   media-organize FOLDER "Event" --by-month  one folder per month: "MM Event"
+#   media-organize --year YEARFOLDER [--do]   every subfolder of a year at once
+#
+# Files are only MOVED (renamed) on the same disk. Nothing is copied or
+# overwritten. Deleting (identical copies, JPG twins) only happens after a
+# separate question, and is logged like every move.
+
+VERSION="1.0"
+PROG="media-organize"
+
+# --- Settings -----------------------------------------------------------
+# Defaults. media-setup writes your own values to $CONFIG.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/media-tools/config"
+ARCHIVE_ROOT="$HOME/Media"
+SPLIT_PHOTO_VIDEO="yes"
+PHOTO_DIR="Photo"
+VIDEO_DIR="Video"
+EXPORT_DIR="Export"
+BRAND_FOLDERS="yes"
+OWN_MODELS=""
+OTHER_DIR="Misc"
+FOLDER_LEVEL="month"
+FILE_TYPES="raw jpg video"
+
+# Read KEY="value" lines from the settings file (the file is read, never run)
+load_config() {
+    local line key val
+    [ -f "$CONFIG" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*([A-Z_]+)=\"([^\"]*)\"[[:space:]]*$ ]] || continue
+        key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+        case "$key" in
+            ARCHIVE_ROOT|SPLIT_PHOTO_VIDEO|PHOTO_DIR|VIDEO_DIR|EXPORT_DIR|BRAND_FOLDERS|\
+            OWN_MODELS|OTHER_DIR|FOLDER_LEVEL|FILE_TYPES) ;;
+            *) continue ;;
+        esac
+        case "$val" in "~") val="$HOME" ;; "~/"*) val="$HOME/${val:2}" ;; esac
+        printf -v "$key" '%s' "$val"
+    done < "$CONFIG"
+    return 0
+}
+find_setup() {   # media-setup next to this script, or in PATH
+    local here; here="$(dirname "$(realpath "$0")")"
+    if [ -x "$here/media-setup" ]; then echo "$here/media-setup"
+    else command -v media-setup; fi
+}
+run_setup() {
+    local s; s="$(find_setup)"
+    if [ -z "$s" ]; then
+        echo "media-setup was not found. Put it in the same folder as $PROG."; exit 1
+    fi
+    "$s"
+}
+
+RAW_EXT="CR2 CR3 NEF NRW ARW DNG RAF ORF RW2 PEF SRW"
+VIDEO_EXT="MOV MP4 M4V 3GP AVI MTS M2TS"
+VIDEO_SIDE="SRT THM LRF"                # small files that follow their video
+LOCAL_TIME_BRANDS="canon dji"           # video brands that store local time
+JPG_EXT="JPG JPEG HEIC"
+EXPORT_SOFTWARE="lightroom|photoshop"   # Software tag => it is an export
+# Old folder names that mean "no event": they become "MM Unsorted" (--year)
+# (camera folders, and month names in English and Scandinavian languages)
+UNSORTED_NAMES="random|unsorted|diverse|misc|kamerabilder|camera|dcim|jpg|jpeg|raw|nikon[0-9]*|[0-9]{3}[a-z0-9_]{5}|januar[i]?|februar[i]?|mars|april|mai|maj|juni|juli|august[i]?|september|oktober|november|desember|december|january|february|march|may|june|july|october"
+UNSORTED="Unsorted"
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/media-tools/$PROG.log"
+
+derive_settings() {
+    DISK="${ARCHIVE_ROOT%/}"
+    if [ "$SPLIT_PHOTO_VIDEO" = yes ]; then
+        PHOTO_ROOT="$DISK/$PHOTO_DIR"; VIDEO_ROOT="$DISK/$VIDEO_DIR"
+    else
+        PHOTO_ROOT="$DISK"; VIDEO_ROOT="$DISK"
+    fi
+    EXPORT_ROOT="$DISK/$EXPORT_DIR"
+    OTHER="$OTHER_DIR"
+    USE_RAW=0; USE_JPG=0; USE_PNG=0
+    [[ " $FILE_TYPES " == *" raw "* ]] && USE_RAW=1
+    [[ " $FILE_TYPES " == *" jpg "* ]] && USE_JPG=1
+    [[ " $FILE_TYPES " == *" png "* ]] && USE_PNG=1
+    if [ "$FOLDER_LEVEL" = year ]; then MM=""; PERIOD="year"; else MM="MM "; PERIOD="month"; fi
+    BRANDP=""; [ "$BRAND_FOLDERS" = yes ] && BRANDP="BRAND/"
+}
+HAVE_CONFIG=0
+load_config && HAVE_CONFIG=1
+derive_settings
+
+if [ -t 1 ]; then
+    BOLD=$'\e[1m'; DIM=$'\e[2m'; RESET=$'\e[0m'
+    GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RED=$'\e[31m'; CYAN=$'\e[36m'
+else
+    BOLD=""; DIM=""; RESET=""; GREEN=""; YELLOW=""; RED=""; CYAN=""
+fi
+ok()   { echo "${GREEN}✔${RESET} $1"; }
+fail() { echo "${RED}✘${RESET} $1"; }
+info() { echo "${DIM}$1${RESET}"; }
+head_line() { echo "${CYAN}${BOLD}── $1 ${2:-─────────────────────────────────────}${RESET}"; }
+
+usage() {
+    local own="every brand gets its own folder"
+    [ -n "$OWN_MODELS" ] && own="own cameras: ${OWN_MODELS//|/, }; others go to $OTHER/"
+    [ "$BRAND_FOLDERS" = yes ] || own="no brand folders"
+    cat <<HELP
+$PROG $VERSION – move old photos and videos into the new structure
+
+Nothing is changed unless you add --do. Try it on a copy first.
+
+Usage:
+  $PROG FOLDER "${MM}Event"        show what would happen (nothing is moved)
+  $PROG FOLDER "${MM}Event" --do   move the files (asks before moving)
+  $PROG FOLDER "Event" --by-month [--do]
+                                  one folder per $PERIOD, each photo goes to its
+                                  own $PERIOD (e.g. a big "Unsorted" folder)
+  $PROG --year YEARFOLDER [--do]  every subfolder of a year folder at once
+  --png                           handle only the PNG files (screenshots)
+  --video                         handle only videos
+  --file-date                     no date inside the file or in its name? Use the
+                                  file time. Only when those times are original.
+  --to FOLDER                     put files in FOLDER/YEAR/${MM}Event inside the
+                                  archive instead, e.g. --to "Work/Clients"
+  $PROG --setup                   change the settings (runs media-setup)
+  $PROG --version
+
+  FOLDER      an old folder, e.g. "Old/2013/Hiking 07.08"
+HELP
+    if [ "$FOLDER_LEVEL" = year ]; then cat <<HELP
+  Event       the new folder name, e.g. "Hiking". The year comes from the photos.
+HELP
+    else cat <<HELP
+  MM Event    the new folder name, e.g. "08 Hiking"
+              The month (MM) is required. The year comes from the photos.
+HELP
+    fi
+    cat <<HELP
+  YEARFOLDER  e.g. "Old/2020". Each subfolder gets its old name with
+              the dates removed$( [ "$FOLDER_LEVEL" = month ] && echo ", and the month of its first photo"):
+                "24.06 Wedding"  →  "${MM/MM/06}Wedding"
+                "06-15", "Random" (no name)  →  "${MM}$UNSORTED", one per $PERIOD
+              Loose files in the year folder itself also become "${MM}$UNSORTED".
+              A folder that only holds folders is opened; every folder
+              with photos in it is one event. ⚠ marks an event folder
+              with photos from more than one $PERIOD (all go to the first).
+              Want another name for a folder? Run that folder on its own
+              first (FOLDER "${MM}Event" --do), then --year for the rest.
+
+Where files go (your settings, archive: $DISK):
+  photos           $(rel "$PHOTO_ROOT")/${BRANDP}YEAR/${MM}Event/
+  videos (--video) $(rel "$VIDEO_ROOT")/${BRANDP}YEAR/${MM}Event/
+  Lightroom/Photoshop exports
+                   $(rel "$EXPORT_ROOT")/${BRANDP}YEAR/${MM}Event/
+  brands           $own
+  file types       $FILE_TYPES
+  .xmp files follow their RAW file and get the same new name.
+
+Stays where it is (listed, never moved):
+  files without a date, JPGs that have a RAW twin (same name, same
+  camera, same time), file types you did not choose, hidden files,
+  and anything whose new name already exists.
+
+Check (built in):
+  A file whose new name already exists is compared byte for byte with
+  the file that has that name. With --do, after moving, it asks:
+    Delete identical copies?  [y/N]
+    Delete JPG twins (the RAW file is kept)?  [y/N]
+  Then empty old folders are removed, and what is left is listed.
+
+Every move and delete is written to $LOG
+Settings: $CONFIG
+HELP
+}
+rel() { local r="${1#"$DISK/"}"; [ "$r" = "$DISK" ] && r="(archive)"; echo "$r"; }
+
+case "${1:-}" in
+    -v|--version) echo "$PROG $VERSION"; exit 0 ;;
+    -h|--help|"") usage; exit 0 ;;
+    --setup)      run_setup; exit $? ;;
+esac
+
+# --- First run: ask the setup questions ---------------------------------
+if [ "$HAVE_CONFIG" -eq 0 ]; then
+    if [ ! -t 0 ]; then
+        fail "No settings yet. Run media-setup (or $PROG --setup) first."; exit 1
+    fi
+    echo
+    echo "${BOLD}Welcome to $PROG!${RESET} This is the first run, so a few questions first."
+    run_setup || exit 1
+    load_config || exit 1
+    derive_settings
+fi
+
+# --- 0. Arguments -------------------------------------------------------
+YEARMODE=0; DO=0; BYMONTH=0; ARGS=(); TO=""; NEXT_TO=0; FILEDATE=0; PNG=0; VIDEO=0
+for A in "$@"; do
+    if [ "$NEXT_TO" -eq 1 ]; then TO="${A%/}"; NEXT_TO=0; continue; fi
+    case "$A" in
+        --to)       NEXT_TO=1 ;;
+        --year)     YEARMODE=1 ;;
+        --do)       DO=1 ;;
+        --by-month) BYMONTH=1 ;;
+        --file-date) FILEDATE=1 ;;
+        --png)       PNG=1 ;;
+        --video)     VIDEO=1 ;;
+        --*)        fail "Unknown option: $A"; exit 1 ;;
+        *)          ARGS+=("$A") ;;
+    esac
+done
+
+if [ ! -d "$DISK" ]; then
+    fail "Archive not found: $DISK  (is the disk connected? Change it with $PROG --setup)"; exit 1
+fi
+command -v exiftool >/dev/null || { fail "exiftool is not installed."; exit 1; }
+[ "$NEXT_TO" -eq 1 ] && { fail "--to needs a folder, e.g. --to \"Work/Clients\""; exit 1; }
+[ "$PNG" -eq 1 ] && [ "$VIDEO" -eq 1 ] && { fail "Use --png or --video, not both."; exit 1; }
+if [ "$PNG" -eq 0 ] && [ "$VIDEO" -eq 0 ] && [ $((USE_RAW + USE_JPG + USE_PNG)) -eq 0 ]; then
+    fail "No photo types chosen in the settings. Use --video, or run $PROG --setup."; exit 1
+fi
+TOROOT=""; [ -n "$TO" ] && TOROOT="$DISK/$TO"
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+: > "$TMP/jobs"; : > "$TMP/plan"; : > "$TMP/stay"; : > "$TMP/info"; : > "$TMP/datesrc"
+
+# A folder name without dates: "24.06 Wedding" -> "Wedding",
+# "Trip to Rome 26.02 - 28.02" -> "Trip to Rome", "06-15" -> ""
+clean_name() {
+    local n="$1"
+    # "Trip.To.Rome.2003" / "Summer_23.06-01.07": dots/_ between words
+    local dotre='[[:alpha:]][._][[:alpha:]0-9&]'
+    if [[ "$n" != *" "* && "$n" =~ $dotre ]]; then
+        n=$(echo "$n" | sed -E ":a; s/_/ /g; s/([[:alpha:]&])\.([[:alpha:]0-9&])/\1 \2/; s/([0-9])\.([[:alpha:]&])/\1 \2/; ta")
+    fi
+    local -a w; read -ra w <<< "$n"
+    local num='^([0-9][0-9.-]*|-|\([0-9]+\))$'
+    while [ "${#w[@]}" -gt 0 ] && [[ "${w[0]}" =~ $num ]]; do w=("${w[@]:1}"); done
+    while [ "${#w[@]}" -gt 0 ] && [[ "${w[-1]}" =~ $num ]]; do unset 'w[-1]'; done
+    echo "${w[*]}"
+}
+
+# jobs: src|eventname|bymonth|auto|depth|label|month
+#   auto=1: the month comes from the first photo
+#   depth=1: only files directly in src (loose files in a year folder)
+if [ "$YEARMODE" -eq 1 ]; then
+    [ "${#ARGS[@]}" -eq 1 ] || { fail "Usage: $PROG --year YEARFOLDER [--do]"; exit 1; }
+    [ "$BYMONTH" -eq 0 ] || { fail "--by-month is not used with --year."; exit 1; }
+    YDIR="$(realpath -m -- "${ARGS[0]%/}")"
+    [ -d "$YDIR" ] || { fail "Folder not found: $YDIR"; exit 1; }
+    add_job() {   # $1 folder  $2 name source (folder name to use)
+        local d="$1" old="$2" name
+        name="$(clean_name "$old")"
+        local label="${d#"$YDIR"/}"
+        if [ -z "$name" ] || [[ "${name,,}" =~ ^($UNSORTED_NAMES)$ ]]; then
+            echo "$d|$UNSORTED|1|0||$label|" >> "$TMP/jobs"
+        else
+            echo "$d|$name|0|1||$label|" >> "$TMP/jobs"
+        fi
+    }
+    walk() {      # a folder with files is an event; a folder with only folders is opened
+        local d="$1" nm="$2" sub
+        if [ -n "$(find "$d" -maxdepth 1 -type f -not -name '.*' -print -quit)" ]; then
+            add_job "$d" "$nm"; return
+        fi
+        local -a subs=()
+        while IFS= read -r -d '' sub; do subs+=("$sub"); done \
+            < <(find "$d" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print0 | sort -z)
+        local allsplit=1
+        for sub in "${subs[@]}"; do
+            [[ "$(basename "${sub,,}")" =~ ^(jpg|jpeg|raw|cr2)$ ]] || allsplit=0
+        done
+        if [ "${#subs[@]}" -gt 0 ] && [ "$allsplit" -eq 1 ]; then
+            add_job "$d" "$nm"; return       # JPG/ + RAW/ side by side: one event
+        fi
+        if [ "${#subs[@]}" -eq 1 ]; then
+            walk "${subs[0]}" "$nm"          # only one subfolder: keep this name
+        else
+            for sub in "${subs[@]}"; do walk "$sub" "$(basename "$sub")"; done
+        fi
+    }
+    while IFS= read -r -d '' d; do
+        walk "$d" "$(basename "$d")"
+    done < <(find "$YDIR" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print0 | sort -z)
+    if [ -n "$(find "$YDIR" -maxdepth 1 -type f -not -name '.*' -print -quit)" ]; then
+        echo "$YDIR|$UNSORTED|1|0|1|(loose files)|" >> "$TMP/jobs"
+    fi
+    SOURCES=("$YDIR")
+    TITLE="$YDIR  →  --year"
+else
+    [ "${#ARGS[@]}" -eq 2 ] || { usage; exit 1; }
+    SRC="$(realpath -m -- "${ARGS[0]%/}")"
+    EVENT="${ARGS[1]}"
+    [ -d "$SRC" ] || { fail "Folder not found: $SRC"; exit 1; }
+    [[ "$EVENT" == */* ]] && { fail "The new name cannot contain /."; exit 1; }
+    if [ "$BYMONTH" -eq 1 ]; then
+        if [ -z "$EVENT" ] || { [ "$FOLDER_LEVEL" = month ] && [[ "$EVENT" =~ ^[0-9]{2}\  ]]; }; then
+            fail "With --by-month, give the name without a month, e.g. \"Unsorted\"."; exit 1
+        fi
+        echo "$SRC|$EVENT|1|0||$(basename "$SRC")|" >> "$TMP/jobs"
+    elif [ "$FOLDER_LEVEL" = year ]; then
+        [ -n "$EVENT" ] || { fail "Give a name for the new folder, e.g. \"Hiking\"."; exit 1; }
+        echo "$SRC|$EVENT|0|0||$(basename "$SRC")|" >> "$TMP/jobs"
+    elif [[ "$EVENT" =~ ^(0[1-9]|1[0-2])\ +(.+)$ ]]; then
+        echo "$SRC|${BASH_REMATCH[2]}|0|0||$(basename "$SRC")|${BASH_REMATCH[1]}" >> "$TMP/jobs"
+    else
+        fail "The new name must start with the month, e.g. \"08 Hiking\"."; exit 1
+    fi
+    SOURCES=("$SRC")
+    TITLE="$SRC  →  $EVENT"
+fi
+
+echo
+echo "${BOLD}🗂  $PROG $VERSION${RESET}"
+echo
+info "  Reading ${SOURCES[0]} ..."
+
+# --- 1+2. Read each folder and decide what happens to each file ---------
+#   plan:  src|dst|kind|rawsrc|job        kind = photo | export | xmp
+#   stay:  src|reason|detail|job
+#   info:  job|first-date|newfolder|last-date
+EXT_ARGS=()
+MAIN_EXT="$RAW_EXT"; SIDE_EXT="XMP"; ROOT_MAIN="$PHOTO_ROOT"; KIND="photo"
+FMT='$Directory/$FileName|$Make|$Model|$Software|$DateTimeOriginal|$CreateDate|$FileModifyDate|-'
+if [ "$PNG" -eq 1 ]; then EXT_ARGS=(-ext PNG)    # --png: only the PNG files
+elif [ "$VIDEO" -eq 1 ]; then                    # --video: only video files
+    for e in $VIDEO_EXT; do EXT_ARGS+=(-ext "$e"); done
+    MAIN_EXT="$VIDEO_EXT"; SIDE_EXT="$VIDEO_SIDE"; ROOT_MAIN="$VIDEO_ROOT"; KIND="video"
+    FMT='$Directory/$FileName|$Make|$Model|$Software|$DateTimeOriginal|$CreationDate|$FileModifyDate|$CreateDate'
+else                                             # the photo types chosen in media-setup
+    [ "$USE_RAW" -eq 1 ] && for e in $RAW_EXT; do EXT_ARGS+=(-ext "$e"); done
+    [ "$USE_JPG" -eq 1 ] && for e in $JPG_EXT; do EXT_ARGS+=(-ext "$e"); done
+    [ "$USE_PNG" -eq 1 ] && EXT_ARGS+=(-ext PNG)
+fi
+BRANDS=1; [ "$BRAND_FOLDERS" = yes ] || BRANDS=0
+JOB=0
+while IFS='|' read -r J_SRC J_NAME J_BYMONTH J_AUTO J_DEPTH J_LABEL J_MONTH; do
+    JOB=$((JOB + 1))
+    DEPTH=(); RFLAG=(-r)
+    [ -n "$J_DEPTH" ] && { DEPTH=(-maxdepth 1); RFLAG=(); }
+    find "$J_SRC" "${DEPTH[@]}" -type f -not -path '*/.*' -printf '%p\n' | sort > "$TMP/all"
+    exiftool -q -q -f "${RFLAG[@]}" -i HIDDEN "${EXT_ARGS[@]}" -p "$FMT" \
+        "$J_SRC" > "$TMP/meta" 2>/dev/null
+    : > "$TMP/utc"
+    [ "$VIDEO" -eq 1 ] && exiftool -q -q -f "${RFLAG[@]}" -i HIDDEN "${EXT_ARGS[@]}" -api QuickTimeUTC \
+        -p '$Directory/$FileName|$CreateDate' "$J_SRC" > "$TMP/utc" 2>/dev/null
+    J_FILE=$(echo "$J_NAME" | tr ' ' '-')
+
+    awk -F'|' -v raw="$MAIN_EXT" -v side="$SIDE_EXT" -v video="$VIDEO" -v utcf="$TMP/utc" \
+        -v localb="$LOCAL_TIME_BRANDS" -v own="$OWN_MODELS" -v other="$OTHER" -v brands="$BRANDS" \
+        -v level="$FOLDER_LEVEL" -v rawlist="$RAW_EXT" -v jpglist="$JPG_EXT" -v vidlist="$VIDEO_EXT" \
+        -v rawon="$USE_RAW" -v jpgon="$USE_JPG" \
+        -v bymonth="$J_BYMONTH" -v auto="$J_AUTO" -v month="$J_MONTH" -v evname="$J_NAME" \
+        -v evf="$J_FILE" -v job="$JOB" -v photo="$ROOT_MAIN" -v export="$EXPORT_ROOT" \
+        -v sw="$EXPORT_SOFTWARE" -v pngonly="$PNG" -v filedate="$FILEDATE" -v dsf="$TMP/datesrc" -v toroot="$TOROOT" -v planf="$TMP/plan" -v stayf="$TMP/stay" -v infof="$TMP/info" '
+    BEGIN {
+        k = split(raw, a, " "); for (i=1; i<=k; i++) israw[a[i]] = 1
+        k = split(own, a, "|"); for (i=1; i<=k; i++) ownm[tolower(a[i])] = 1
+        k = split(side, a, " "); for (i=1; i<=k; i++) isside[a[i]] = 1
+        k = split(localb, a, " "); for (i=1; i<=k; i++) islocal[a[i]] = 1
+        k = split(rawlist, a, " "); for (i=1; i<=k; i++) anyraw[a[i]] = 1
+        k = split(jpglist, a, " "); for (i=1; i<=k; i++) anyjpg[a[i]] = 1
+        k = split(vidlist, a, " "); for (i=1; i<=k; i++) anyvid[a[i]] = 1
+        if (video) while ((getline line < utcf) > 0) { q = index(line, "|"); utc[substr(line, 1, q-1)] = substr(line, q+1) }
+    }
+    function d14(s,   t) { t = s; gsub(/[^0-9]/, "", t)
+        if (length(t) < 14 || substr(t,1,4) < "1990") return ""; return substr(t,1,14) }
+    function twinkey(d, s,   t) {             # JPG/ and RAW/ side by side count as one folder
+        t = d; if (tolower(t) ~ /\/(jpg|jpeg|raw|cr2)$/) sub(/\/[^\/]*$/, "", t)
+        return tolower(t "/" s) }
+    function namedate(f,   t, a) {           # a date in the file name, or ""
+        if (match(f, /(19|20)[0-9][0-9][01][0-9][0-3][0-9][_-][0-2][0-9][0-5][0-9][0-5][0-9]/)) {
+            t = substr(f, RSTART, RLENGTH); gsub(/[_-]/, "", t); return t }
+        if (match(f, /(19|20)[0-9][0-9]-[01][0-9]-[0-3][0-9][ _][0-2][0-9]\.[0-5][0-9]\.[0-5][0-9]/)) {
+            t = substr(f, RSTART, RLENGTH); gsub(/[^0-9]/, "", t); return t }
+        if (match(f, /(19|20)[0-9][0-9]-[01][0-9]-[0-3][0-9]-[0-2][0-9]-[0-5][0-9]-[0-5][0-9]/)) {
+            t = substr(f, RSTART, RLENGTH); gsub(/[^0-9]/, "", t); return t }
+        if (match(f, /-(19|20)[0-9][0-9][01][0-9][0-3][0-9]-WA[0-9]/)) {
+            return substr(f, RSTART + 1, 8) "000000" }
+        if (match(f, /^1[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]\./)) {
+            return strftime("%Y%m%d%H%M%S", int(substr(f, 1, 10))) }
+        return "" }
+    function stay(p, why, det) { print p "|" why "|" det "|" job >> stayf }
+    FILENAME == ARGV[1] {                       # no Make, but a DJI_ name: DJI
+        if (($2 == "-" || $2 == "") && $1 ~ /\/DJI_[^\/]*$/) { $2 = "DJI"; $0 = $1 "|" $2 "|" $3 "|" $4 "|" $5 "|" $6 "|" $7 "|" $8 }
+        meta[$1] = $0; next }
+    {
+        path = $0
+        file = path; sub(/.*\//, "", file)
+        dir = path;  sub(/\/[^\/]*$/, "", dir)
+        ext = file;  sub(/.*\./, "", ext); EXT = toupper(ext)
+        stem = file; sub(/\.[^.]*$/, "", stem)
+        n++; P[n] = path; D[n] = dir; E[n] = EXT; S[n] = stem
+        key = tolower(dir "/" stem)
+        tk = twinkey(dir, stem); TK[n] = tk
+        if (EXT in israw) rawp[tk] = path
+        if (EXT in isside) {                    # stem.xmp, stem.CR2.xmp, stem.SRT
+            s2 = stem; sub(/\.[^.]*$/, "", s2)
+            xmp[tolower(dir "/" stem)] = xmp[tolower(dir "/" stem)] path SUBSEP
+            if (s2 != stem) xmp[tolower(dir "/" s2)] = xmp[tolower(dir "/" s2)] path SUBSEP
+        }
+    }
+    END {
+        first = ""; last = ""
+        for (i=1; i<=n; i++) {
+            if (!(P[i] in meta)) continue
+            split(meta[P[i]], m, "|")
+            dt = d14(m[5]); if (dt == "") dt = d14(m[6])
+            if (video && dt == "") {             # the name, then QuickTime CreateDate (UTC, except Canon/DJI)
+                fn = P[i]; sub(/.*\//, "", fn); dt = d14(namedate(fn))
+                if (dt != "") { print "name" >> dsf; FROMNAME[i] = 1 }
+                else { split(m[2], w, " "); dt = (tolower(w[1]) in islocal) ? d14(m[8]) : d14(utc[P[i]]) } }
+            if (dt == "") { fn = P[i]; sub(/.*\//, "", fn); dt = d14(namedate(fn)); if (dt != "") { print "name" >> dsf; FROMNAME[i] = 1 } }
+            if (dt == "" && filedate) { dt = d14(m[7]); if (dt != "") print "filetime" >> dsf }
+            DT[i] = dt
+            if (dt != "" && (first == "" || dt < first)) first = dt
+            if (dt != "" && dt > last) last = dt
+            if (dt != "" && (E[i] in israw))     # RAW signature: camera + time
+                rawsig[TK[i]] = tolower(m[3]) "|" dt
+        }
+        year = substr(first, 1, 4)
+        mm = auto ? substr(first, 5, 2) : month
+        ev = (level == "year") ? evname : mm " " evname
+        print job "|" first "|" ev "|" last >> infof
+        for (i=1; i<=n; i++) {
+            path = P[i]; EXT = E[i]; key = tolower(D[i] "/" S[i])
+            if (EXT in isside) continue                        # handled with its main file
+            if (!(path in meta)) {
+                if (pngonly) { stay(path, "not a PNG (--png only handles PNG)", ""); continue }
+                if (video)   { stay(path, "not a video (" EXT ")", ""); continue }
+                if (EXT == "PNG") stay(path, "PNG (run with --png)", "")
+                else if (EXT in anyvid) stay(path, "video (run with --video)", "")
+                else if (EXT in anyraw) stay(path, rawon ? "could not be read" : "RAW (not chosen in media-setup)", "")
+                else if (EXT in anyjpg) stay(path, jpgon ? "could not be read" : EXT " (not chosen in media-setup)", "")
+                else stay(path, "not a photo (" EXT ")", "")
+                continue
+            }
+            split(meta[path], m, "|")
+            if (DT[i] == "") { stay(path, "no date in the file", ""); continue }
+            tk = TK[i]
+            if (!(EXT in israw) && (tk in rawsig) && rawsig[tk] == tolower(m[3]) "|" DT[i]) {
+                stay(path, "JPG twin of a RAW file", rawp[tk]); continue }
+            make = m[2]; split(make, w, " "); b = w[1]
+            if (toupper(b) == "CANON") b = "Canon"
+            if (b == "-" || b == "") brand = other
+            else if (own == "") brand = b
+            else brand = (tolower(m[3]) in ownm || (b == "DJI" && (m[3] == "-" || m[3] == ""))) ? b : other
+            if (!brands) brand = ""
+            isexport = (!video && tolower(m[4]) ~ sw)
+            root = isexport ? export : photo
+            if (toroot != "") { root = toroot; brand = "" }
+            num = S[i]
+            if (match(num, /[0-9][0-9][0-9]+(-[0-9][0-9]?| ?\([0-9]+\))$/))   # copy suffix: -2, (1)
+                { t = substr(num, RSTART); sub(/(-[0-9][0-9]?| ?\([0-9]+\))$/, "", t); num = t }
+            if (match(num, /[0-9]+[^0-9]*$/)) { num = substr(num, RSTART); sub(/[^0-9]+$/, "", num) } else num = "0000"
+            if (i in FROMNAME) {                 # the name was the date: no photo number in it
+                if (match(S[i], /-WA[0-9]+$/))      num = substr(S[i], RSTART + 3)
+                else if (match(S[i], /[^0-9][0-9]-[0-9]+$/) || match(S[i], /\.[0-9][0-9]-[0-9]+$/)) {
+                    t = S[i]; sub(/.*-/, "", t); num = sprintf("%04d", t + 0) }
+                else num = "0000"
+            }
+            newstem = substr(DT[i],1,8) "-" substr(DT[i],9,6) "-" num "-" evf
+            bb = (brand == "") ? "" : brand "/"
+            if (bymonth) folder = root "/" bb substr(DT[i],1,4) "/" ((level == "year") ? "" : substr(DT[i],5,2) " ") evname
+            else         folder = root "/" bb year "/" ev
+            print path "|" folder "/" newstem "." EXT "|" (isexport ? "export" : "photo") "||" job >> planf
+            if ((EXT in israw) && (key in xmp)) {
+                c = split(xmp[key], xs, SUBSEP)
+                for (k=1; k<c; k++) {
+                    x = xs[k]; xf = x; sub(/.*\//, "", xf)
+                    xx = xf; sub(/.*\./, "", xx); xx = toupper(xx)
+                    if (xx == "XMP") xe = (tolower(xf) ~ /\.[a-z0-9]+\.xmp$/) ? "." EXT ".xmp" : ".xmp"
+                    else xe = "." xx
+                    print x "|" folder "/" newstem xe "|xmp|" path "|" job >> planf
+                    usedx[x] = 1
+                }
+            }
+        }
+        for (i=1; i<=n; i++) if ((E[i] in isside) && !(P[i] in usedx)) stay(P[i], E[i] " without a " (video ? "video" : "RAW file") " that moves", "")
+    }' "$TMP/meta" "$TMP/all"
+done < "$TMP/jobs"
+
+# --- Names that already exist (or are used twice) stay, and are checked -
+# An .xmp file stays when its RAW file stays.
+: > "$TMP/plan2"; : > "$TMP/dups"
+declare -A SEEN STAYED
+NCHECK=$(awk -F'|' '$3!="xmp" {print $2}' "$TMP/plan" | while IFS= read -r D; do
+    [ -e "$D" ] && echo x; done | wc -l)
+[ "$NCHECK" -gt 0 ] && info "  Comparing $NCHECK file(s) whose new name already exists ..."
+add_stay() { echo "$1|$2|$3|$4" >> "$TMP/stay"; STAYED[$1]=1; }
+check_same() {   # $1 src  $2 the file that already has the new name  $3 job
+    if cmp -s "$1" "$2"; then
+        add_stay "$1" "identical copy already in the new folder" "$2" "$3"
+        echo "$1|$2" >> "$TMP/dups"
+    else
+        add_stay "$1" "new name taken by a DIFFERENT file" "$2" "$3"
+    fi
+}
+while IFS='|' read -r S D K R J; do
+    [ "$K" = xmp ] && continue
+    # A JPG whose RAW twin was already moved in an earlier run stays too
+    TWIN=""
+    case "${D##*.}" in JPG|JPEG|HEIC)
+        for X in $RAW_EXT; do [ -e "${D%.*}.$X" ] && TWIN="${D%.*}.$X"; done ;;
+    esac
+    if [ -n "$TWIN" ]; then
+        add_stay "$S" "JPG twin of a RAW file" "$TWIN" "$J"
+    elif [ -e "$D" ]; then
+        check_same "$S" "$D" "$J"
+    elif [ -n "${SEEN[$D]:-}" ]; then
+        check_same "$S" "${SEEN[$D]}" "$J"
+    else
+        SEEN[$D]="$S"
+        echo "$S|$D|$K|$R|$J" >> "$TMP/plan2"
+    fi
+done < "$TMP/plan"
+while IFS='|' read -r S D K R J; do
+    [ "$K" = xmp ] || continue
+    if [ -n "${STAYED[$R]:-}" ]; then
+        add_stay "$S" "stays with its RAW file" "" "$J"
+    elif [ -e "$D" ] || [ -n "${SEEN[$D]:-}" ]; then
+        add_stay "$S" "new name already exists (.xmp)" "$D" "$J"
+    else
+        SEEN[$D]="$S"
+        echo "$S|$D|$K|$R|$J" >> "$TMP/plan2"
+    fi
+done < "$TMP/plan"
+mv "$TMP/plan2" "$TMP/plan"
+awk -F'|' '$2=="JPG twin of a RAW file" {print $1 "|" $3}' "$TMP/stay" > "$TMP/twins"
+
+NP=$(awk -F'|' '$3=="photo"' "$TMP/plan" | wc -l)
+NE=$(awk -F'|' '$3=="export"' "$TMP/plan" | wc -l)
+NX=$(awk -F'|' '$3=="xmp"' "$TMP/plan" | wc -l)
+NS=$(wc -l < "$TMP/stay")
+ND=$(wc -l < "$TMP/dups")
+NT=$(wc -l < "$TMP/twins")
+
+# --- 3. Show the plan ---------------------------------------------------
+echo
+head_line "From"
+echo "  $(rel "${SOURCES[0]}")"
+if [ "$YEARMODE" -eq 1 ]; then
+    echo
+    head_line "Folders" "──────────────────────────────────"
+    if [ "$FOLDER_LEVEL" = year ]; then SPANLEN=4; else SPANLEN=6; fi
+    JOB=0
+    while IFS='|' read -r J_SRC J_NAME J_BYMONTH J_AUTO J_DEPTH J_LABEL J_MONTH; do
+        JOB=$((JOB + 1))
+        C=$(awk -F'|' -v j="$JOB" '$5==j && $3!="xmp"' "$TMP/plan" | wc -l)
+        L=$(awk -F'|' -v j="$JOB" '$4==j' "$TMP/stay" | wc -l)
+        NEW=$(awk -F'|' -v j="$JOB" '$1==j {print $3}' "$TMP/info")
+        SPAN=$(awk -F'|' -v j="$JOB" -v n="$SPANLEN" '$1==j && substr($2,1,n) != substr($4,1,n) {
+            print substr($2,1,4) "-" substr($2,5,2) " … " substr($4,1,4) "-" substr($4,5,2)}' "$TMP/info")
+        [ "$J_BYMONTH" = 1 ] && NEW="${MM}$J_NAME ${DIM}(per $PERIOD)${RESET}"
+        [ "$C" -eq 0 ] && NEW="${DIM}(nothing to move)${RESET}"
+        EXTRA=""; [ "$L" -gt 0 ] && EXTRA="  ${YELLOW}$L stay${RESET}"
+        [ "$J_BYMONTH" != 1 ] && [ -n "$SPAN" ] && [ "$C" -gt 0 ] && EXTRA="$EXTRA  ${YELLOW}⚠ photos from $SPAN${RESET}"
+        printf '  %s\n      → %s  %s%d%s%s\n' "$J_LABEL" "$NEW" "$DIM" "$C" "$RESET" "$EXTRA"
+    done < "$TMP/jobs"
+fi
+echo
+head_line "To" "───────────────────────────────────────"
+if [ -s "$TMP/plan" ]; then
+    cut -d'|' -f2 "$TMP/plan" | sed 's|/[^/]*$||' | sort | uniq -c | while read -r C F; do
+        printf '  %s%5d%s  %s\n' "$BOLD" "$C" "$RESET" "$(rel "$F")"
+    done
+else
+    info "  Nothing to move."
+fi
+echo
+if [ "$VIDEO" -eq 1 ]; then printf '  %d video(s), %d side file(s) (.srt/.thm/.lrf)\n' "$NP" "$NX"
+else printf '  %d photo(s), %d export(s), %d .xmp file(s)\n' "$NP" "$NE" "$NX"; fi
+DN=$(grep -c '^name$' "$TMP/datesrc"); DF=$(grep -c '^filetime$' "$TMP/datesrc")
+[ "$DN" -gt 0 ] && info "  $DN date(s) read from the file name (no date inside the file)"
+[ "$DF" -gt 0 ] && info "  $DF date(s) taken from the file time (--file-date)"
+if [ "$YEARMODE" -eq 0 ] && [ -s "$TMP/plan" ]; then
+    echo
+    head_line "Examples" "─────────────────────────────────"
+    head -n 5 "$TMP/plan" | while IFS='|' read -r S D K R J; do
+        echo "  $(basename "$S")"
+        echo "    ${DIM}→${RESET} $(basename "$D")"
+    done
+fi
+if [ "$NS" -gt 0 ]; then
+    echo
+    head_line "Stays where it is ($NS)" "──────────────────────"
+    cut -d'|' -f2 "$TMP/stay" | sort | uniq -c | while read -r C R; do
+        printf '  %s%5d%s  %s\n' "$YELLOW" "$C" "$RESET" "$R"
+    done
+fi
+
+PLANFILE="$HOME/$PROG-plan.txt"
+{
+    echo "# $PROG $VERSION plan for: $TITLE"
+    echo "# MOVE:"
+    awk -F'|' '{print $1 "  →  " $2}' "$TMP/plan"
+    echo "# STAYS:"
+    awk -F'|' '{print $1 "  :  " $2 ($3 != "" ? "  (" $3 ")" : "")}' "$TMP/stay"
+} > "$PLANFILE"
+echo
+info "  The full list is in $PLANFILE"
+
+if [ "$DO" -eq 0 ]; then
+    echo
+    echo "${BOLD}Nothing has been moved.${RESET} To do it, run the same command with --do at the end."
+    if [ "$ND" -gt 0 ] || [ "$NT" -gt 0 ]; then
+        info "  With --do it will also ask about deleting $ND identical copy(ies) and $NT JPG twin(s)."
+    fi
+    echo
+    exit 0
+fi
+
+# --- 4. Move ------------------------------------------------------------
+mkdir -p "$(dirname "$LOG")"
+declare -A MOVEDTO
+if [ -s "$TMP/plan" ]; then
+    # Every folder a file is moved out of must be writable (e.g. NTFS read-only flag)
+    RO=$(cut -d'|' -f1 "$TMP/plan" | sed 's|/[^/]*$||' | sort -u | while IFS= read -r F; do
+        [ -w "$F" ] || echo "$F"; done)
+    if [ -n "$RO" ]; then
+        echo
+        fail "$(echo "$RO" | wc -l) old folder(s) are read-only, so nothing can be moved out of them:"
+        echo "$RO" | head -n 5 | while IFS= read -r F; do echo "    $(rel "$F")"; done
+        echo
+        echo "  Fix (removes the read-only flag on the folders only, files are not changed):"
+        echo "    find \"${SOURCES[0]}\" -type d ! -perm -u+w -exec chmod u+w {} +"
+        echo
+        exit 1
+    fi
+    echo
+    read -rp "${BOLD}Move these files now?${RESET} [y/N] " A
+    case "$A" in y|Y) ;; *) echo; info "Cancelled. Nothing has been moved."; exit 0 ;; esac
+    echo "# $(date '+%Y-%m-%d %H:%M')  $TITLE" >> "$LOG"
+    MOVED=0; ERR=0
+    while IFS='|' read -r S D K R J; do
+        mkdir -p "$(dirname "$D")"
+        if mv -n "$S" "$D" && [ -e "$D" ] && [ ! -e "$S" ]; then
+            printf '%s\t%s\n' "$S" "$D" >> "$LOG"
+            MOVEDTO[$S]="$D"
+            MOVED=$((MOVED + 1))
+        else
+            ERR=$((ERR + 1)); fail "Could not move: $(rel "$S")"
+        fi
+    done < "$TMP/plan"
+    echo
+    ok "$MOVED file(s) moved."
+    [ "$ERR" -gt 0 ] && fail "$ERR file(s) could not be moved – they are still in the old folder."
+    if [ "$ERR" -gt 0 ]; then info "  No delete questions, because some moves failed."; echo; exit 1; fi
+fi
+
+# --- 5. Delete identical copies and JPG twins (asks, default No) ---------
+delete_list() {   # $1 list file (src|kept file)  $2 question  $3 log word
+    local -a DEL=(); local S K A N=0 P
+    while IFS='|' read -r S K; do
+        K="${MOVEDTO[$K]:-$K}"            # the kept file may have just moved
+        # only if the kept file is really there, and (for copies) still identical
+        if [ -s "$K" ] && [ -e "$S" ] && { [ "$3" = TWIN ] || cmp -s "$S" "$K"; }; then
+            DEL+=("$S|$K")
+        fi
+    done < "$1"
+    [ "${#DEL[@]}" -eq 0 ] && return 0
+    echo
+    read -rp "${BOLD}$2 (${#DEL[@]})${RESET} [y/N] " A
+    case "$A" in y|Y) ;; *) info "  Kept."; return 0 ;; esac
+    for P in "${DEL[@]}"; do
+        S="${P%%|*}"; K="${P#*|}"
+        if rm -f -- "$S"; then
+            printf 'DELETED-%s\t%s\t(kept: %s)\n' "$3" "$S" "$K" >> "$LOG"; N=$((N + 1))
+        fi
+    done
+    ok "$N file(s) deleted."
+}
+delete_list "$TMP/dups"  "Delete identical copies? The file in the new folder is kept." COPY
+delete_list "$TMP/twins" "Delete JPG twins? Their RAW file is kept." TWIN
+
+# --- 6. Remove empty folders and show what is left ----------------------
+EMPTY=$(find "${SOURCES[@]}" -depth -type d -empty -print -delete | wc -l)
+echo
+[ "$EMPTY" -gt 0 ] && ok "$EMPTY empty folder(s) removed."
+LEFT=$(find "${SOURCES[@]}" -type f -not -path '*/.*' 2>/dev/null | sort)
+if [ -z "$LEFT" ]; then
+    info "  No photos left in the old folder (only hidden files, if any)."
+else
+    echo
+    head_line "Left in the old folder" "──────────────────────"
+    C=$(echo "$LEFT" | wc -l)
+    if [ "$C" -le 15 ]; then
+        echo "$LEFT" | while IFS= read -r F; do
+            R=$(awk -F'|' -v f="$F" '$1==f {print $2; exit}' "$TMP/stay")
+            printf '  %s  %s%s%s\n' "$(rel "$F")" "$DIM" "${R:-}" "$RESET"
+        done
+    else
+        echo "$LEFT" | awk -F'|' 'NR==FNR {r[$1]=$2; next} {print (($0 in r) ? r[$0] : "other")}' "$TMP/stay" - \
+            | sort | uniq -c | sort -rn | while read -r N R; do printf '  %s%5d%s  %s\n' "$YELLOW" "$N" "$RESET" "$R"; done
+        echo "  ${DIM}in these folders:${RESET}"
+        echo "$LEFT" | sed 's|/[^/]*$||' | sort | uniq -c | sort -rn | head -n 8 | while read -r N F; do
+            printf '  %5d  %s\n' "$N" "$(rel "$F")"; done
+        info "  All $C names are in $PLANFILE"
+    fi
+fi
+echo
+exit 0
